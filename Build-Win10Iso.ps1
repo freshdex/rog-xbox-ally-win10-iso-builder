@@ -1,68 +1,71 @@
 ﻿<#
 .SYNOPSIS
-    Customizable Windows 10 22H2 (ESU) + ASUS ROG Xbox Ally (2025 / RC73YA)
-    Bootable ISO Builder.
+    Builds a Windows 10 22H2 (x64, en-US, Pro) bootable ISO with the latest
+    Extended Security Updates (ESU) integrated and all consumer Microsoft Store
+    apps removed (keeping Microsoft Store and core runtime frameworks).
 
 .DESCRIPTION
-    Builds a tailored, bootable Windows 10 22H2 ISO with:
-      - Latest Windows 10 22H2 updates including Extended Security Updates (ESU)
-        pulled directly from Microsoft servers via UUP dump (or from a local ISO)
-      - Optional extra .msu / .cab packages from ExtraUpdates\
-      - All official ASUS ROG Xbox Ally (2025 / RC73YA) drivers downloaded &
-        unpacked directly from ASUS's CDN and injected offline into install.wim
-      - Integrated ROG Xbox Ally Windows 10 MediaTek Wi-Fi drop fix
-        (https://github.com/freshdex/rog-xbox-ally-win10-wifi-fix) triggered via
-        minimal autounattend.xml (works even on OEM ACPI MSDM hardware)
-      - Full privacy & debloat customization:
-          * Microsoft Store app removal profiles (KeepStoreOnly,
-            RemoveAllIncludingStore, KeepEssentialUtilities, None)
-          * Disable Telemetry & Diagnostic services (DiagTrack / dmwappushservice)
-          * Disable Cortana & Start Menu Bing/Web Search
-          * Disable Consumer Experiences, Ads & Store app auto-reinstall
-          * Disable News & Interests (Feeds) & Meet Now
-          * Disable OneDrive setup & sync
-          * Disable Windows Error Reporting
-          * Optional Disable Xbox Game Bar / Game DVR
-          * Optional UI polish (show file extensions, open Explorer to This PC)
+    1. Queries UUP dump for the latest Windows 10 22H2 (19045.xxxx) amd64
+       Feature Update build (which includes the latest ESU Cumulative Update,
+       Servicing Stack Update, and .NET updates directly from Microsoft's
+       Windows Update servers) and builds an updated ISOFOLDER via
+       uup-converter-wimlib. (Alternatively, accepts an existing -BaseIsoPath.)
+    2. Optionally slipstreams any additional .msu or .cab packages placed in
+       the ExtraUpdates folder (e.g., ESU Licensing Preparation Package or
+       newer Microsoft Update Catalog packages).
+    3. Mounts install.wim, removes all provisioned Microsoft Store apps except
+       Microsoft Store + core frameworks, and applies offline registry policies
+       to stop Windows Consumer Experiences / ContentDeliveryManager from
+       re-downloading Store apps after installation.
+    4. Exports install.wim to reclaim space (or converts to install.esd with
+       -ConvertToEsd) and masters a dual BIOS + UEFI bootable ISO using
+       cdimage.exe (bundled with UUP dump) or Windows ADK oscdimg.exe.
 
 .EXAMPLE
     .\Build-Win10Iso.ps1
-    Launches the interactive customization wizard.
+    Builds the latest Windows 10 22H2 Pro x64 en-US ISO with ESU updates and
+    Store apps stripped.
 
 .EXAMPLE
-    .\Build-Win10Iso.ps1 -ConfigFile .\presets\rog-xbox-ally-recommended.json -NonInteractive
-    Runs a completely unattended build using the recommended ROG Xbox Ally preset.
+    .\Build-Win10Iso.ps1 -BuildNumber "19045.7940" -ConvertToEsd
+    Pins a specific build (e.g., Dec 2026 Patch Tuesday ESU) and compresses
+    install.wim to install.esd so the ISO fits on FAT32 USB drives.
 
 .EXAMPLE
-    .\Build-Win10Iso.ps1 -BaseIsoPath "D:\Win10.iso" -ConfigFile .\presets\rog-xbox-ally-recommended.json -NonInteractive
-    Customizes an existing local Windows 10 ISO using the recommended preset.
+    .\Build-Win10Iso.ps1 -BaseIsoPath "D:\ISOs\Win10_22H2.iso"
+    Skips UUP dump and customizes an existing local Windows 10 ISO instead.
 #>
 
 [CmdletBinding()]
 param(
     [Parameter()]
-    [string]$ConfigFile = "",
+    [string]$WorkDir = "",
 
     [Parameter()]
-    [switch]$NonInteractive,
+    [string]$OutputDir = "",
 
     [Parameter()]
-    [string]$WorkDir = (Join-Path $PSScriptRoot "work"),
+    [string]$ExtraUpdatesDir = "",
 
     [Parameter()]
-    [string]$OutputDir = (Join-Path $PSScriptRoot "output"),
+    [string]$DriversDir = "",
 
     [Parameter()]
-    [string]$ExtraUpdatesDir = (Join-Path $PSScriptRoot "ExtraUpdates"),
+    [switch]$IncludeRogXboxAllyWifiFix,
 
     [Parameter()]
-    [string]$CustomDriversDir = (Join-Path $PSScriptRoot "CustomDrivers"),
+    [string]$OutputTag = "",
 
     [Parameter()]
-    [string]$BaseIsoPath = "",
+    [ValidateSet("professional", "core", "professionaln", "coren")]
+    [string]$Edition = "professional",
 
     [Parameter()]
-    [string]$ExistingIsoFolder = "",
+    [string]$Language = "en-us",
+
+    [Parameter()]
+    [ValidateSet("amd64", "x86", "arm64")]
+    [string]$Arch = "amd64",
 
     [Parameter()]
     [string]$BuildNumber = "",
@@ -71,16 +74,92 @@ param(
     [string]$BuildUuid = "",
 
     [Parameter()]
+    [string]$BaseIsoPath = "",
+
+    [Parameter()]
+    [string]$ExistingIsoFolder = "",
+
+    [Parameter()]
+    [string[]]$KeepAppPatterns = @(
+        '^Microsoft\.WindowsStore$',
+        '^Microsoft\.StorePurchaseApp$',
+        '^Microsoft\.DesktopAppInstaller$',
+        '^Microsoft\.SecHealthUI$',
+        '^Microsoft\.VCLibs\.',
+        '^Microsoft\.NET\.Native\.',
+        '^Microsoft\.UI\.Xaml\.',
+        '^Microsoft\.Services\.Store\.Engagement$'
+    ),
+
+    [Parameter()]
+    [switch]$IncludeNetFx3,
+
+    [Parameter()]
+    [switch]$IncludeTerminalCanary,
+
+    [Parameter()]
+    [switch]$IncludePowerShellPreview,
+
+    [Parameter()]
+    [switch]$IncludeChrome,
+
+    [Parameter()]
+    [switch]$ApplyStasixUltraPerformance,
+
+    [Parameter()]
+    [switch]$UltraDebloat,
+
+    [Parameter()]
+    [switch]$KeepDefender,
+
+    [Parameter()]
+    [switch]$KeepOneDrive,
+
+    [Parameter()]
+    [switch]$KeepEdge,
+
+    [Parameter()]
+    [switch]$ConvertToEsd,
+
+    [Parameter()]
+    [switch]$CreateUsb,
+
+    [Parameter()]
+    [int]$UsbDiskNumber = -1,
+
+    [Parameter()]
+    [ValidateSet("MBR", "GPT")]
+    [string]$UsbPartitionScheme = "MBR",
+
+    [Parameter()]
+    [switch]$UsbUseDualPartition,
+
+    [Parameter()]
+    [string]$UsbVolumeLabel = "WIN10_22H2",
+
+    [Parameter()]
+    [switch]$ForceUsbFormat,
+
+    [Parameter()]
     [switch]$SkipCleanupWorkDir
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-#region Logging & Core Helpers
+# Ensure TLS 1.2 works in Windows PowerShell 5.1 for GitHub / UUP dump / Microsoft endpoints
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
-function Write-Banner {
+$scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $WorkDir)         { $WorkDir         = Join-Path $scriptRoot "work" }
+if (-not $OutputDir)       { $OutputDir       = Join-Path $scriptRoot "output" }
+if (-not $ExtraUpdatesDir) { $ExtraUpdatesDir = Join-Path $scriptRoot "ExtraUpdates" }
+
+#region Helper Functions
+
+function Write-Step {
     param([string]$Message)
     Write-Output ""
     Write-Output "======================================================================"
@@ -88,12 +167,23 @@ function Write-Banner {
     Write-Output "======================================================================"
 }
 
-function Write-Info { param([string]$Message) Write-Output "[INFO] $Message" }
-function Write-Ok   { param([string]$Message) Write-Output "[ OK ] $Message" }
-function Write-Warn { param([string]$Message) Write-Output "[WARN] $Message" }
+function Write-Info {
+    param([string]$Message)
+    Write-Output "[INFO] $Message"
+}
+
+function Write-Ok {
+    param([string]$Message)
+    Write-Output "[ OK ] $Message"
+}
+
+function Write-Warn {
+    param([string]$Message)
+    Write-Output "[WARN] $Message"
+}
 
 function Test-IsAdministrator {
-    $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
@@ -114,36 +204,221 @@ function Invoke-NativeChecked {
     try {
         $global:LASTEXITCODE = 0
         & $FilePath @ArgumentList
-        $code = $LASTEXITCODE
-        if ($code -ne 0) {
-            throw "$Description failed with exit code $code."
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0) {
+            throw "$Description failed with exit code $exitCode."
         }
     } finally {
-        if ($pushed) { Pop-Location }
+        if ($pushed) {
+            Pop-Location
+        }
     }
 }
 
-function Expand-ZipFast {
-    param(
-        [Parameter(Mandatory)][string]$ZipPath,
-        [Parameter(Mandatory)][string]$DestinationDir
-    )
-    New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+function Enable-OfflineRegistryPrivileges {
+    if (-not ("OfflineRegPrivilegeHelper" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class OfflineRegPrivilegeHelper {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct LUID {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct TOKEN_PRIVILEGES {
+        public int PrivilegeCount;
+        public LUID Luid;
+        public int Attributes;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool LookupPrivilegeValueW(string lpSystemName, string lpName, out LUID lpLuid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static void EnableAll() {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008, out token)) return;
+        try {
+            string[] privs = new[] { "SeTakeOwnershipPrivilege", "SeRestorePrivilege", "SeBackupPrivilege" };
+            foreach (var p in privs) {
+                LUID luid;
+                if (LookupPrivilegeValueW(null, p, out luid)) {
+                    var tp = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = 2 };
+                    AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+        } finally {
+            CloseHandle(token);
+        }
+    }
+}
+"@ -Language CSharp -ErrorAction Stop
+    }
+    [OfflineRegPrivilegeHelper]::EnableAll()
+}
+
+function Grant-OfflineRegistryKeyFullControl {
+    param([Parameter(Mandatory)][string]$SubKeyPath)
+    Enable-OfflineRegistryPrivileges
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
     try {
-        foreach ($entry in $zip.Entries) {
-            $destPath = Join-Path $DestinationDir $entry.FullName
-            if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\")) {
-                New-Item -ItemType Directory -Path $destPath -Force | Out-Null
-            } else {
-                $parent = Split-Path -Path $destPath -Parent
-                if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+        $ownKey = $baseKey.OpenSubKey($SubKeyPath, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership)
+        if ($ownKey) {
+            try {
+                $acl = $ownKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+                $acl.SetOwner($adminSid)
+                $ownKey.SetAccessControl($acl)
+            } finally {
+                $ownKey.Dispose()
+            }
+        }
+        $permKey = $baseKey.OpenSubKey($SubKeyPath, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor [System.Security.AccessControl.RegistryRights]::ChangePermissions)
+        if ($permKey) {
+            try {
+                $acl = $permKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+                $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                    $adminSid,
+                    [System.Security.AccessControl.RegistryRights]::FullControl,
+                    [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
+                    [System.Security.AccessControl.PropagationFlags]::None,
+                    [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $acl.SetAccessRule($rule)
+                $permKey.SetAccessControl($acl)
+            } finally {
+                $permKey.Dispose()
             }
         }
     } finally {
-        $zip.Dispose()
+        $baseKey.Dispose()
     }
+}
+
+function Set-OfflineRegistryValue {
+    param(
+        [Parameter(Mandatory)][string]$HiveRelativePath,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][object]$Value,
+        [Parameter(Mandatory)][ValidateSet("DWord", "String", "ExpandString", "Binary")][string]$Kind
+    )
+    $subKey = $HiveRelativePath -replace '^HKLM\\', ''
+    $regKind = [Microsoft.Win32.RegistryValueKind]::$Kind
+    $writeVal = $Value
+    if ($Kind -eq "DWord") {
+        # Convert both signed Int32 and unsigned 32-bit values (e.g. 0x80000001) safely to Int32 for .NET Registry API
+        if ($Value -is [int]) {
+            $writeVal = $Value
+        } else {
+            $writeVal = [BitConverter]::ToInt32([BitConverter]::GetBytes([int64]$Value), 0)
+        }
+    }
+
+    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        try {
+            $k = $baseKey.CreateSubKey($subKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
+            try {
+                $k.SetValue($Name, $writeVal, $regKind)
+                return $true
+            } finally {
+                if ($k) { $k.Dispose() }
+            }
+        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+            Grant-OfflineRegistryKeyFullControl -SubKeyPath $subKey
+            $k2 = $baseKey.OpenSubKey($subKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
+            if (-not $k2) {
+                $k2 = $baseKey.CreateSubKey($subKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
+            }
+            try {
+                $k2.SetValue($Name, $writeVal, $regKind)
+                return $true
+            } finally {
+                if ($k2) { $k2.Dispose() }
+            }
+        }
+    } catch {
+        Write-Warn "  Registry write skipped for '$HiveRelativePath\$Name': $($_.Exception.Message)"
+        return $false
+    } finally {
+        $baseKey.Dispose()
+    }
+}
+
+function Remove-OfflineRegistryValue {
+    param(
+        [Parameter(Mandatory)][string]$HiveRelativePath,
+        [Parameter(Mandatory)][string]$Name
+    )
+    $subKey = $HiveRelativePath -replace '^HKLM\\', ''
+    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        try {
+            $k = $baseKey.OpenSubKey($subKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
+        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+            Grant-OfflineRegistryKeyFullControl -SubKeyPath $subKey
+            $k = $baseKey.OpenSubKey($subKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
+        }
+        if ($k) {
+            try {
+                if ($null -ne $k.GetValue($Name, $null)) {
+                    $k.DeleteValue($Name, $false)
+                    return $true
+                }
+            } finally {
+                $k.Dispose()
+            }
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $baseKey.Dispose()
+    }
+}
+
+function Set-RegistryDword {
+    param(
+        [Parameter(Mandatory)][string]$KeyPath,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][int]$Value
+    )
+    if (-not (Test-Path -LiteralPath $KeyPath)) {
+        New-Item -Path $KeyPath -Force | Out-Null
+    }
+    New-ItemProperty -Path $KeyPath -Name $Name -Value $Value -PropertyType DWord -Force | Out-Null
+}
+
+function Dismount-OfflineRegistryHive {
+    param([Parameter(Mandatory)][string]$HiveMountKey)
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        Start-Sleep -Milliseconds 500
+        $proc = Start-Process -FilePath "reg.exe" -ArgumentList @("unload", $HiveMountKey) -Wait -NoNewWindow -PassThru
+        if ($proc.ExitCode -eq 0) {
+            return
+        }
+        Write-Warn "reg unload $HiveMountKey attempt $attempt failed (exit $($proc.ExitCode)); retrying..."
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+    }
+    throw "Failed to unload offline registry hive '$HiveMountKey'. Close any tools accessing the registry and run: reg unload $HiveMountKey"
 }
 
 function Set-IniValue {
@@ -162,134 +437,47 @@ function Set-IniValue {
     Set-Content -LiteralPath $FilePath -Value $content -Encoding ASCII -NoNewline
 }
 
-function Set-RegistryValue {
-    param(
-        [Parameter(Mandatory)][string]$KeyPath,
-        [Parameter(Mandatory)][string]$Name,
-        [Parameter(Mandatory)]$Value,
-        [Parameter()][ValidateSet("DWord", "String", "ExpandString")][string]$Type = "DWord"
-    )
-    if (-not (Test-Path -LiteralPath $KeyPath)) {
-        New-Item -Path $KeyPath -Force | Out-Null
-    }
-    try {
-        New-ItemProperty -Path $KeyPath -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
-    } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-        Write-Warn "Skipped TrustedInstaller-protected registry value '$KeyPath\$Name' (access denied)."
-    }
-}
-
-function Dismount-OfflineRegistryHive {
-    param([Parameter(Mandatory)][string]$HiveMountKey)
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-    for ($attempt = 1; $attempt -le 6; $attempt++) {
-        Start-Sleep -Milliseconds 500
-        $proc = Start-Process -FilePath "reg.exe" -ArgumentList @("unload", $HiveMountKey) -Wait -NoNewWindow -PassThru
-        if ($proc.ExitCode -eq 0) { return }
-        Write-Warn "reg unload $HiveMountKey attempt $attempt failed (exit $($proc.ExitCode)); retrying..."
-        [GC]::Collect()
-        [GC]::WaitForPendingFinalizers()
-    }
-    throw "Failed to unload offline registry hive '$HiveMountKey'. Close tools inspecting registry and run: reg unload $HiveMountKey"
-}
-
-function Ensure-IsoMasteringTool {
+function Find-IsoMasteringTool {
     param([string]$UupDir)
 
-    $toolsDir = Join-Path $PSScriptRoot "tools"
     if ($UupDir -and (Test-Path -LiteralPath $UupDir)) {
         $bundled = Get-ChildItem -LiteralPath $UupDir -Recurse -File -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -in @("cdimage.exe", "oscdimg.exe") } |
             Select-Object -First 1
-        if ($bundled) { return $bundled.FullName }
+        if ($bundled) {
+            return $bundled.FullName
+        }
     }
 
     $candidates = @(
-        (Join-Path $toolsDir "cdimage.exe"),
-        (Join-Path $toolsDir "oscdimg.exe"),
+        (Join-Path $PSScriptRoot "tools\cdimage.exe"),
+        (Join-Path $PSScriptRoot "tools\oscdimg.exe"),
         "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe",
         "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\x86\Oscdimg\oscdimg.exe"
     )
-    foreach ($p in $candidates) {
-        if (Test-Path -LiteralPath $p) { return $p }
+
+    foreach ($path in $candidates) {
+        if ($path -and (Test-Path -LiteralPath $path)) {
+            return $path
+        }
     }
+
     foreach ($cmd in @("oscdimg.exe", "cdimage.exe")) {
         $found = Get-Command $cmd -ErrorAction SilentlyContinue
-        if ($found) { return $found.Source }
-    }
-
-    # Bootstrap cdimage.exe from official UUP dump uup-converter-wimlib package (SHA-256 verified)
-    $szCandidates = @("C:\Program Files\7-Zip\7z.exe", "C:\Program Files (x86)\7-Zip\7z.exe")
-    $sz = $szCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if (-not $sz) {
-        $c = Get-Command "7z.exe" -ErrorAction SilentlyContinue
-        if ($c) { $sz = $c.Source }
-    }
-
-    if ($sz) {
-        Write-Info "Downloading cdimage.exe from UUP dump converter archive..."
-        New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
-        $conv7z = Join-Path $toolsDir "uup-converter-wimlib.7z"
-        Invoke-WebRequest -Uri "https://uupdump.net/misc/uup-converter-wimlib-v128m.7z" -OutFile $conv7z -TimeoutSec 45
-        $hash = (Get-FileHash -LiteralPath $conv7z -Algorithm SHA256).Hash.ToLower()
-        if ($hash -ne "1597f39d614529843dcadf630ed6dd4543c955ea703b6b0d1fdbe65aa078a5f1") {
-            Remove-Item -LiteralPath $conv7z -Force -ErrorAction SilentlyContinue
-            throw "SHA-256 verification failed for uup-converter-wimlib.7z ($hash)."
+        if ($found) {
+            return $found.Source
         }
-        $null = & $sz e $conv7z "-o$toolsDir" "bin\cdimage.exe" -y 2>&1
-        Remove-Item -LiteralPath $conv7z -Force -ErrorAction SilentlyContinue
-        $cdimage = Join-Path $toolsDir "cdimage.exe"
-        if (Test-Path -LiteralPath $cdimage) { return $cdimage }
     }
 
-    throw @"
-Could not locate cdimage.exe or oscdimg.exe.
-Install Windows ADK (Deployment Tools) or 7-Zip so cdimage.exe can be bootstrapped automatically.
-"@
-}
-
-function Get-KeepPatternsForProfile {
-    param([string]$ProfileName, [string[]]$CustomPatterns)
-
-    $frameworks = @(
-        '^Microsoft\.SecHealthUI$',
-        '^Microsoft\.VCLibs\.',
-        '^Microsoft\.NET\.Native\.',
-        '^Microsoft\.UI\.Xaml\.',
-        '^Microsoft\.Services\.Store\.Engagement$'
-    )
-
-    $storeCore = @(
-        '^Microsoft\.WindowsStore$',
-        '^Microsoft\.StorePurchaseApp$',
-        '^Microsoft\.DesktopAppInstaller$'
-    )
-
-    $utilities = @(
-        '^Microsoft\.WindowsCalculator$',
-        '^Microsoft\.Windows\.Photos$',
-        '^Microsoft\.ScreenSketch$',
-        '^Microsoft\.WindowsNotepad$',
-        '^Microsoft\.Paint$'
-    )
-
-    $result = switch ($ProfileName) {
-        "RemoveAllIncludingStore" { $frameworks }
-        "KeepStoreOnly"           { $frameworks + $storeCore }
-        "KeepEssentialUtilities"  { $frameworks + $storeCore + $utilities }
-        "None"                    { @('.*') }
-        default                   { $frameworks + $storeCore }
-    }
-
-    if ($CustomPatterns -and $CustomPatterns.Count -gt 0) {
-        $result = @($result + $CustomPatterns | Select-Object -Unique)
-    }
-    return $result
+    return $null
 }
 
 function Test-ShouldKeepApp {
-    param([string]$DisplayName, [string]$PackageName, [string[]]$Patterns)
+    param(
+        [string]$DisplayName,
+        [string]$PackageName,
+        [string[]]$Patterns
+    )
     foreach ($pattern in $Patterns) {
         if (($DisplayName -match $pattern) -or ($PackageName -match $pattern)) {
             return $true
@@ -300,215 +488,35 @@ function Test-ShouldKeepApp {
 
 #endregion
 
-#region Configuration & Interactive Wizard
-
-function Get-DefaultConfig {
-    return [ordered]@{
-        Edition                    = "professional"          # professional | core | professionaln | coren
-        Language                   = "en-us"
-        Arch                       = "amd64"
-        IncludeEsuUpdates          = $true                   # Integrates latest 22H2 ESU updates via UUP dump
-        IncludeNetFx3              = $false                  # Integrate .NET Framework 3.5
-        ConvertToEsd               = $false                  # Compress install.wim -> install.esd (<4 GB for FAT32)
-        IncludeRogXboxAllyDrivers  = $true                   # Auto-download & inject all ASUS RC73YA drivers
-        RogDriverCategories        = @("All")                # All or subset of categories
-        IncludeRogXboxAllyWifiFix  = $true                   # Integrate freshdex/rog-xbox-ally-win10-wifi-fix
-        StoreAppsProfile           = "KeepStoreOnly"         # KeepStoreOnly | RemoveAllIncludingStore | KeepEssentialUtilities | None
-        CustomKeepAppPatterns      = @()
-        DisableTelemetry           = $true                   # AllowTelemetry=0, DiagTrack/dmwappushservice disabled, AdID/Timeline off
-        DisableCortanaAndWebSearch = $true                   # Disable Cortana + Start Menu Bing/Web search
-        DisableConsumerFeatures    = $true                   # Disable CloudContent + ContentDeliveryManager (no silent app re-install)
-        DisableNewsAndMeetNow      = $true                   # Disable Taskbar News & Interests + Meet Now
-        DisableOneDrive            = $true                   # Remove OneDriveSetup from Default User Run + disable FileSyncNGSC
-        DisableErrorReporting      = $true                   # Disable Windows Error Reporting
-        DisableGameDvr             = $false                  # Disable Xbox Game Bar / Game DVR (kept enabled by default for handhelds)
-        UiShowFileExtensions       = $true                   # Show file extensions + open File Explorer to This PC
-        OutputTag                  = ""                      # Optional custom suffix for output ISO name
-    }
-}
-
-function Merge-ConfigFile {
-    param([hashtable]$BaseConfig, [string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        throw "ConfigFile not found: $Path"
-    }
-    $json = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    foreach ($prop in $json.PSObject.Properties) {
-        if ($BaseConfig.Contains($prop.Name)) {
-            $BaseConfig[$prop.Name] = $prop.Value
-        }
-    }
-    return $BaseConfig
-}
-
-function Read-YesNo {
-    param([string]$Prompt, [bool]$Default)
-    $hint = if ($Default) { "[Y/n]" } else { "[y/N]" }
-    while ($true) {
-        $ans = (Read-Host "$Prompt $hint").Trim()
-        if ($ans -eq "") { return $Default }
-        if ($ans -match '^(y|yes)$') { return $true }
-        if ($ans -match '^(n|no)$')  { return $false }
-        Write-Host "  Please enter Y or N." -ForegroundColor Yellow
-    }
-}
-
-function Read-Choice {
-    param([string]$Title, [string[]]$Options, [int]$DefaultIndex = 0)
-    Write-Host ""
-    Write-Host $Title -ForegroundColor Cyan
-    for ($i = 0; $i -lt $Options.Count; $i++) {
-        $marker = if ($i -eq $DefaultIndex) { " (default)" } else { "" }
-        Write-Host ("  [{0}] {1}{2}" -f ($i + 1), $Options[$i], $marker)
-    }
-    while ($true) {
-        $ans = (Read-Host "Select [1-$($Options.Count)] (Enter = $($DefaultIndex + 1))").Trim()
-        if ($ans -eq "") { return $DefaultIndex }
-        $num = 0
-        if ([int]::TryParse($ans, [ref]$num) -and $num -ge 1 -and $num -le $Options.Count) {
-            return ($num - 1)
-        }
-        Write-Host "  Invalid choice." -ForegroundColor Yellow
-    }
-}
-
-function Invoke-InteractiveWizard {
-    param([hashtable]$Cfg)
-
-    Clear-Host
-    Write-Host "======================================================================" -ForegroundColor Cyan
-    Write-Host "  Windows 10 22H2 (ESU) + ROG Xbox Ally (2025) Custom ISO Builder"      -ForegroundColor Cyan
-    Write-Host "======================================================================" -ForegroundColor Cyan
-    Write-Host ""
-    Write-Host "Customize every option below. Press Enter to accept the default." -ForegroundColor Gray
-
-    # 1. Preset quick-start
-    $presetChoice = Read-Choice -Title "1. Starting Preset:" -Options @(
-        "ROG Xbox Ally Recommended (Win10 Pro + ESU + All RC73YA Drivers + Wi-Fi Fix + Debloat, keep Store)",
-        "ROG Xbox Ally Ultra-Minimal (Everything above + remove MS Store + disable Game DVR + ESD)",
-        "Generic Clean Windows 10 PC (Win10 Pro + ESU + Debloat, no ROG Ally drivers/fix)",
-        "Customize every option manually (start from current settings)"
-    ) -DefaultIndex 0
-
-    if ($presetChoice -eq 0) {
-        $p = Join-Path $PSScriptRoot "presets\rog-xbox-ally-recommended.json"
-        if (Test-Path $p) { $Cfg = Merge-ConfigFile -BaseConfig $Cfg -Path $p }
-    } elseif ($presetChoice -eq 1) {
-        $p = Join-Path $PSScriptRoot "presets\rog-xbox-ally-ultra-minimal.json"
-        if (Test-Path $p) { $Cfg = Merge-ConfigFile -BaseConfig $Cfg -Path $p }
-    } elseif ($presetChoice -eq 2) {
-        $p = Join-Path $PSScriptRoot "presets\generic-win10-clean.json"
-        if (Test-Path $p) { $Cfg = Merge-ConfigFile -BaseConfig $Cfg -Path $p }
-    }
-
-    $customizeDetails = ($presetChoice -eq 3) -or (Read-YesNo -Prompt "`nReview & customize individual options?" -Default ($presetChoice -eq 3))
-
-    if ($customizeDetails) {
-        # Edition
-        $edValues = @("professional", "core", "professionaln", "coren")
-        $edLabels = @("Windows 10 Pro", "Windows 10 Home", "Windows 10 Pro N", "Windows 10 Home N")
-        $edDefault = [Math]::Max(0, [Array]::IndexOf($edValues, $Cfg.Edition))
-        $Cfg.Edition = $edValues[(Read-Choice -Title "Windows 10 Edition:" -Options $edLabels -DefaultIndex $edDefault)]
-
-        # Language
-        $langAns = (Read-Host "`nLanguage code (e.g. en-us, en-gb) [default: $($Cfg.Language)]").Trim()
-        if ($langAns) { $Cfg.Language = $langAns.ToLower() }
-
-        # Updates & ISO format
-        Write-Host "`n--- Updates & ISO Format ---" -ForegroundColor Cyan
-        $Cfg.IncludeEsuUpdates = Read-YesNo -Prompt "Integrate all latest Windows 10 22H2 updates including ESU?" -Default $Cfg.IncludeEsuUpdates
-        $Cfg.IncludeNetFx3     = Read-YesNo -Prompt "Integrate .NET Framework 3.5?"                                -Default $Cfg.IncludeNetFx3
-        $Cfg.ConvertToEsd      = Read-YesNo -Prompt "Compress install.wim to install.esd (<4 GB for FAT32 USB)?"   -Default $Cfg.ConvertToEsd
-
-        # ROG Xbox Ally Hardware
-        Write-Host "`n--- ASUS ROG Xbox Ally (2025 / RC73YA) ---" -ForegroundColor Cyan
-        $Cfg.IncludeRogXboxAllyDrivers = Read-YesNo -Prompt "Download & integrate ALL official ROG Xbox Ally (RC73YA) drivers?" -Default $Cfg.IncludeRogXboxAllyDrivers
-        $Cfg.IncludeRogXboxAllyWifiFix = Read-YesNo -Prompt "Integrate ROG Xbox Ally Win10 MediaTek Wi-Fi drop fix?"            -Default $Cfg.IncludeRogXboxAllyWifiFix
-
-        # Store Apps Profile
-        $appValues = @("KeepStoreOnly", "RemoveAllIncludingStore", "KeepEssentialUtilities", "None")
-        $appLabels = @(
-            "Remove all consumer apps, KEEP Microsoft Store + App Installer + core frameworks",
-            "Remove ALL Store apps INCLUDING Microsoft Store (keep only SecHealthUI + core frameworks)",
-            "Remove bloat, KEEP Store + Calculator + Photos + Snip & Sketch + Notepad + Paint",
-            "Keep all default Microsoft Store apps"
-        )
-        $appDefault = [Math]::Max(0, [Array]::IndexOf($appValues, $Cfg.StoreAppsProfile))
-        $Cfg.StoreAppsProfile = $appValues[(Read-Choice -Title "Microsoft Store Apps Removal:" -Options $appLabels -DefaultIndex $appDefault)]
-
-        # Privacy & Debloat Tweaks
-        Write-Host "`n--- Privacy, Telemetry & Bloat Tweaks ---" -ForegroundColor Cyan
-        $Cfg.DisableTelemetry           = Read-YesNo -Prompt "Disable Telemetry, DiagTrack, Advertising ID & Activity History?" -Default $Cfg.DisableTelemetry
-        $Cfg.DisableCortanaAndWebSearch = Read-YesNo -Prompt "Disable Cortana & Start Menu Bing/Web Search?"                    -Default $Cfg.DisableCortanaAndWebSearch
-        $Cfg.DisableConsumerFeatures    = Read-YesNo -Prompt "Disable Consumer Features, Ads & Store app auto-reinstall?"       -Default $Cfg.DisableConsumerFeatures
-        $Cfg.DisableNewsAndMeetNow      = Read-YesNo -Prompt "Disable Taskbar News & Interests and Meet Now?"                   -Default $Cfg.DisableNewsAndMeetNow
-        $Cfg.DisableOneDrive            = Read-YesNo -Prompt "Disable OneDrive auto-install & sync?"                            -Default $Cfg.DisableOneDrive
-        $Cfg.DisableErrorReporting      = Read-YesNo -Prompt "Disable Windows Error Reporting?"                                 -Default $Cfg.DisableErrorReporting
-        $Cfg.DisableGameDvr             = Read-YesNo -Prompt "Disable Xbox Game Bar / Game DVR?"                                -Default $Cfg.DisableGameDvr
-        $Cfg.UiShowFileExtensions       = Read-YesNo -Prompt "Show file extensions & open File Explorer to 'This PC'?"          -Default $Cfg.UiShowFileExtensions
-    }
-
-    Write-Host ""
-    Write-Host "==================== BUILD CONFIGURATION SUMMARY ====================" -ForegroundColor Green
-    foreach ($k in $Cfg.Keys) {
-        $val = if ($Cfg[$k] -is [array]) { ($Cfg[$k] -join ", ") } else { "$($Cfg[$k])" }
-        Write-Host ("  {0,-28} : {1}" -f $k, $val)
-    }
-    Write-Host "=====================================================================" -ForegroundColor Green
-
-    if (-not (Read-YesNo -Prompt "`nStart building the Windows 10 ISO now?" -Default $true)) {
-        Write-Output "Build cancelled by user."
-        exit 0
-    }
-
-    # Save chosen configuration for easy repeatable unattended builds
-    $lastCfgPath = Join-Path $PSScriptRoot "last-config.json"
-    ($Cfg | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $lastCfgPath -Encoding UTF8
-    Write-Info "Saved configuration to $lastCfgPath"
-
-    return $Cfg
-}
-
-#endregion
-
 #region Preflight Checks
 
-$cfg = Get-DefaultConfig
-if ($ConfigFile) {
-    $cfg = Merge-ConfigFile -BaseConfig $cfg -Path $ConfigFile
-}
-if (-not $NonInteractive) {
-    $cfg = Invoke-InteractiveWizard -Cfg $cfg
-}
-
-Write-Banner "Preflight Checks"
+Write-Step "Preflight Checks"
 
 if (-not (Test-IsAdministrator)) {
-    throw "This script must be run as Administrator. Use Start-Builder.bat or open an elevated PowerShell prompt."
+    throw "This script must be run from an elevated PowerShell session (Run as Administrator)."
 }
 
-$WorkDir          = [System.IO.Path]::GetFullPath($WorkDir)
-$OutputDir        = [System.IO.Path]::GetFullPath($OutputDir)
-$ExtraUpdatesDir  = [System.IO.Path]::GetFullPath($ExtraUpdatesDir)
-$CustomDriversDir = [System.IO.Path]::GetFullPath($CustomDriversDir)
+# Resolve paths and verify no spaces (required by UUP dump and cdimage/oscdimg -bootdata)
+$WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
+$OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
+$ExtraUpdatesDir = [System.IO.Path]::GetFullPath($ExtraUpdatesDir)
 
 if ($WorkDir -match '\s') {
-    throw "WorkDir '$WorkDir' contains spaces. Move the folder to a path with no spaces (e.g., C:\Win10Builder)."
+    throw "WorkDir '$WorkDir' contains spaces. UUP dump and cdimage.exe require a path with no spaces (e.g. C:\Win10Builder\work)."
 }
 
-New-Item -ItemType Directory -Path $WorkDir          -Force | Out-Null
-New-Item -ItemType Directory -Path $OutputDir        -Force | Out-Null
-New-Item -ItemType Directory -Path $ExtraUpdatesDir  -Force | Out-Null
-New-Item -ItemType Directory -Path $CustomDriversDir -Force | Out-Null
+New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
+New-Item -ItemType Directory -Path $ExtraUpdatesDir -Force | Out-Null
 
-# Check free disk space via DriveInfo (avoids Get-PSDrive hanging on disconnected network drives)
+# Check free disk space on the WorkDir drive (DriveInfo avoids Get-PSDrive hanging on mapped network drives)
 $workRoot = [System.IO.Path]::GetPathRoot($WorkDir).TrimEnd('\').TrimEnd(':')
 try {
     $driveInfo = [System.IO.DriveInfo]::new($workRoot)
     $freeGB = [math]::Round($driveInfo.AvailableFreeSpace / 1GB, 1)
     Write-Info "Free space on ${workRoot}:\ : $freeGB GB"
     if ($freeGB -lt 18) {
-        throw "Insufficient disk space on ${workRoot}:\ ($freeGB GB free). At least 20-25 GB free is recommended."
+        throw "Insufficient disk space on ${workRoot}:\ ($freeGB GB free). At least 18-25 GB of free space is required."
     } elseif ($freeGB -lt 25) {
         Write-Warn "Less than 25 GB free ($freeGB GB). Build may run tight on disk space."
     }
@@ -516,15 +524,91 @@ try {
     Write-Warn "Could not determine free space on ${workRoot}:\ : $_"
 }
 
-$uupDir            = Join-Path $WorkDir "uup"
-$mountDir          = Join-Path $WorkDir "mount"
-$rogDriversDir     = Join-Path $WorkDir "drivers\RC73YA"
-$rogDriverCache    = Join-Path $PSScriptRoot "driver-cache"
-$wifiFixStagingDir = Join-Path $WorkDir "rog-xbox-ally-win10-wifi-fix"
-$isoFolder         = ""
-$detectedBuild     = "22H2"
+if ($DriversDir) {
+    $DriversDir = [System.IO.Path]::GetFullPath($DriversDir)
+    if (-not (Test-Path -LiteralPath $DriversDir)) {
+        throw "DriversDir not found: $DriversDir"
+    }
+    Write-Info "Drivers to integrate from: $DriversDir"
+}
 
-# Clean up any stale mounts from previously aborted runs
+if ($ApplyStasixUltraPerformance) {
+    $stasixModule = Join-Path $PSScriptRoot "StasixUltraPerf.ps1"
+    if (-not (Test-Path -LiteralPath $stasixModule)) {
+        throw "Required module not found: $stasixModule"
+    }
+    . $stasixModule
+    Write-Info "Stasix Ultra Performance integration: ENABLED"
+}
+
+if ($UltraDebloat) {
+    $debloatModule = Join-Path $PSScriptRoot "UltraDebloat.ps1"
+    if (-not (Test-Path -LiteralPath $debloatModule)) {
+        throw "Required module not found: $debloatModule"
+    }
+    . $debloatModule
+    Write-Info ("Ultra Debloat: ENABLED (Defender={0}, OneDrive={1}, Edge={2})" -f `
+        $(if ($KeepDefender) { "KEEP" } else { "REMOVE" }), `
+        $(if ($KeepOneDrive) { "KEEP" } else { "REMOVE" }), `
+        $(if ($KeepEdge)     { "KEEP" } else { "REMOVE" }))
+}
+
+$optionalSoftwarePackages = $null
+$hasOptionalSoftware = ($IncludeTerminalCanary -or $IncludePowerShellPreview -or $IncludeChrome)
+if ($hasOptionalSoftware) {
+    $optModule = Join-Path $PSScriptRoot "OptionalSoftware.ps1"
+    if (-not (Test-Path -LiteralPath $optModule)) {
+        throw "Required module not found: $optModule"
+    }
+    . $optModule
+    $swNames = [System.Collections.Generic.List[string]]::new()
+    if ($IncludeTerminalCanary)    { $swNames.Add("Windows Terminal Canary") }
+    if ($IncludePowerShellPreview) { $swNames.Add("PowerShell Preview") }
+    if ($IncludeChrome)            { $swNames.Add("Google Chrome") }
+    Write-Info ("Optional software to integrate: {0}" -f ($swNames -join ", "))
+    $softwareCacheDir = Join-Path $PSScriptRoot "SoftwareCache"
+    $optionalSoftwarePackages = Get-OptionalSoftwarePackages `
+        -CacheDir $softwareCacheDir `
+        -Arch $Arch `
+        -IncludeTerminalCanary:$IncludeTerminalCanary `
+        -IncludePowerShellPreview:$IncludePowerShellPreview `
+        -IncludeChrome:$IncludeChrome
+}
+
+if ($CreateUsb) {
+    $usbScript = Join-Path $PSScriptRoot "Write-BootableUsb.ps1"
+    if (-not (Test-Path -LiteralPath $usbScript)) {
+        throw "Required USB writer script not found: $usbScript"
+    }
+    if ($UsbDiskNumber -ge 0) {
+        $chkDisk = Get-Disk -Number $UsbDiskNumber -ErrorAction SilentlyContinue
+        if (-not $chkDisk -or $chkDisk.BusType -ne 'USB' -or $chkDisk.IsSystem -or $chkDisk.IsBoot) {
+            throw "SAFETY BLOCK: -UsbDiskNumber $UsbDiskNumber is not a valid removable USB data disk. Run .\Write-BootableUsb.ps1 -ListDisks to check."
+        }
+        Write-Info "Bootable USB creation: ENABLED (Target Disk $UsbDiskNumber : $($chkDisk.FriendlyName), $([math]::Round($chkDisk.Size/1GB, 1)) GB)"
+    } else {
+        Write-Info "Bootable USB creation: ENABLED (will prompt to pick USB disk after ISO completes)"
+    }
+}
+
+$wifiFixStagingDir = Join-Path $WorkDir "rog-xbox-ally-win10-wifi-fix"
+if ($IncludeRogXboxAllyWifiFix) {
+    Write-Info "Downloading freshdex/rog-xbox-ally-win10-wifi-fix scripts from GitHub..."
+    New-Item -ItemType Directory -Path $wifiFixStagingDir -Force | Out-Null
+    $ghBase = "https://raw.githubusercontent.com/freshdex/rog-xbox-ally-win10-wifi-fix/main"
+    foreach ($f in @("Apply-MediaTekWin10WifiFix.ps1", "Run-Fix.bat", "Check-Status.bat", "Rollback-Fix.bat", "README.md")) {
+        $dest = Join-Path $wifiFixStagingDir $f
+        Invoke-WebRequest -Uri "$ghBase/$f" -OutFile $dest -UseBasicParsing -TimeoutSec 30
+    }
+    Write-Ok "Downloaded ROG Xbox Ally Win10 Wi-Fi fix scripts to $wifiFixStagingDir"
+}
+
+$uupDir = Join-Path $WorkDir "uup"
+$mountDir = Join-Path $WorkDir "mount"
+$isoFolder = ""
+$detectedBuild = "22H2"
+
+# Ensure no stale mount exists from a prior aborted run
 $staleMounts = @(Get-WindowsImage -Mounted | Where-Object {
     ($_.Path -ieq $mountDir) -or ($_.ImagePath -like "$WorkDir*")
 })
@@ -533,114 +617,107 @@ foreach ($m in $staleMounts) {
     Dismount-WindowsImage -Path $m.Path -Discard -ErrorAction SilentlyContinue | Out-Null
 }
 if ($staleMounts.Count -gt 0) {
-    $null = & dism.exe /Cleanup-Wim 2>&1
+    & dism.exe /Cleanup-Wim | Out-Null
 }
 if (Test-Path -LiteralPath $mountDir) {
     Remove-Item -LiteralPath $mountDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 New-Item -ItemType Directory -Path $mountDir -Force | Out-Null
 
-# Download ROG Xbox Ally Wi-Fi fix scripts if enabled
-if ($cfg.IncludeRogXboxAllyWifiFix) {
-    Write-Info "Downloading freshdex/rog-xbox-ally-win10-wifi-fix scripts from GitHub..."
-    New-Item -ItemType Directory -Path $wifiFixStagingDir -Force | Out-Null
-    $ghBase = "https://raw.githubusercontent.com/freshdex/rog-xbox-ally-win10-wifi-fix/main"
-    foreach ($f in @("Apply-MediaTekWin10WifiFix.ps1", "Run-Fix.bat", "Check-Status.bat", "Rollback-Fix.bat", "README.md")) {
-        Invoke-WebRequest -Uri "$ghBase/$f" -OutFile (Join-Path $wifiFixStagingDir $f) -TimeoutSec 30
-    }
-    Write-Ok "Downloaded ROG Xbox Ally Win10 Wi-Fi fix toolkit."
-}
-
-# Download & extract official ASUS ROG Xbox Ally (RC73YA) drivers if enabled
-if ($cfg.IncludeRogXboxAllyDrivers) {
-    Write-Banner "Preparing ASUS ROG Xbox Ally (2025 / RC73YA) Drivers"
-    $driverScript = Join-Path $PSScriptRoot "scripts\Get-RogXboxAllyDrivers.ps1"
-    if (-not (Test-Path -LiteralPath $driverScript)) {
-        throw "Driver downloader script not found: $driverScript"
-    }
-    & $driverScript -OutRoot $rogDriversDir -DownloadCache $rogDriverCache -Categories $cfg.RogDriverCategories
-}
-
 #endregion
 
-#region Phase 1: Acquire Windows 10 22H2 (+ ESU) Installation Files
+#region Phase 1: Acquire Windows 10 22H2 + ESU Media (ISOFOLDER)
 
 if ($ExistingIsoFolder) {
-    Write-Banner "Phase 1: Using Existing Unpacked ISO Folder"
+    Write-Step "Phase 1: Using Existing Unpacked ISO Folder"
     $isoFolder = [System.IO.Path]::GetFullPath($ExistingIsoFolder)
     if (-not (Test-Path -LiteralPath (Join-Path $isoFolder "sources\install.wim"))) {
         throw "ExistingIsoFolder does not contain sources\install.wim: $isoFolder"
     }
     Write-Ok "Using existing ISOFOLDER: $isoFolder"
 } elseif (-not $BaseIsoPath) {
-    Write-Banner "Phase 1: Fetching Windows 10 22H2 (ESU) via UUP dump"
+    Write-Step "Phase 1: Fetching Latest Windows 10 22H2 (ESU) via UUP dump"
 
     if (-not $BuildUuid) {
-        Write-Info "Querying UUP dump API for Windows 10 22H2 (19045) $($cfg.Arch) builds..."
+        Write-Info "Querying UUP dump API for Windows 10 22H2 (19045) $Arch builds..."
         $apiResp = Invoke-RestMethod -Uri "https://api.uupdump.net/listid.php?search=19045" -TimeoutSec 30
+
         if (-not $apiResp -or -not $apiResp.response -or -not $apiResp.response.builds) {
             throw "Unexpected response from UUP dump API."
         }
 
+        # UUP dump returns builds as a keyed JSON object, not an array
         $allBuilds = $apiResp.response.builds.PSObject.Properties | ForEach-Object { $_.Value }
+
         $candidates = $allBuilds | Where-Object {
-            $_.arch -eq $cfg.Arch -and
+            $_.arch -eq $Arch -and
             $_.title -like "Feature update to Windows 10, version 22H2*"
         }
+
         if ($BuildNumber) {
             $candidates = $candidates | Where-Object { $_.build -eq $BuildNumber }
         }
+
         $selectedBuild = $candidates | Sort-Object -Property created -Descending | Select-Object -First 1
+
         if (-not $selectedBuild) {
-            throw "No matching Windows 10 22H2 ($($cfg.Arch)) Feature Update build found on UUP dump."
+            $msg = "No matching Windows 10 22H2 ($Arch) Feature Update build found on UUP dump"
+            if ($BuildNumber) { $msg += " for BuildNumber '$BuildNumber'" }
+            throw "$msg."
         }
 
-        $BuildUuid     = $selectedBuild.uuid
+        $BuildUuid = $selectedBuild.uuid
         $detectedBuild = $selectedBuild.build
-        Write-Ok "Selected build: $($selectedBuild.title) (UUID: $BuildUuid)"
+        Write-Ok "Selected build: $($selectedBuild.title)"
+        Write-Info "Build: $detectedBuild | UUID: $BuildUuid"
     } else {
         $detectedBuild = if ($BuildNumber) { $BuildNumber } else { $BuildUuid.Substring(0, 8) }
         Write-Info "Using explicit BuildUuid: $BuildUuid"
     }
 
     if (Test-Path -LiteralPath $uupDir) {
+        Write-Info "Clearing previous UUP working directory: $uupDir"
         Remove-Item -LiteralPath $uupDir -Recurse -Force
     }
     New-Item -ItemType Directory -Path $uupDir -Force | Out-Null
 
-    $uupZip   = Join-Path $WorkDir "uup_package_$detectedBuild.zip"
-    $getUrl   = "https://uupdump.net/get.php?id=$BuildUuid&pack=$($cfg.Language)&edition=$($cfg.Edition)"
+    $uupZip = Join-Path $WorkDir "uup_package_$detectedBuild.zip"
+    $getUrl = "https://uupdump.net/get.php?id=$BuildUuid&pack=$Language&edition=$Edition"
     $postBody = @{
-        autodl  = 2
-        updates = $(if ($cfg.IncludeEsuUpdates) { 1 } else { 0 })
-        cleanup = 1
+        autodl  = 2   # Download and convert to ISO
+        updates = 1   # Include latest updates (ESU LCU, SSU, .NET)
+        cleanup = 1   # Enable WinSxS cleanup
     }
-    if ($cfg.IncludeNetFx3) { $postBody.netfx = 1 }
+    if ($IncludeNetFx3) {
+        $postBody.netfx = 1
+    }
 
     Write-Info "Downloading UUP dump converter package..."
-    Invoke-WebRequest -Uri $getUrl -Method Post -Body $postBody -OutFile $uupZip -TimeoutSec 60
+    Invoke-WebRequest -Uri $getUrl -Method Post -Body $postBody -OutFile $uupZip -UseBasicParsing -TimeoutSec 60
 
     Write-Info "Extracting UUP dump package to $uupDir..."
-    Expand-ZipFast -ZipPath $uupZip -DestinationDir $uupDir
+    Expand-Archive -LiteralPath $uupZip -DestinationPath $uupDir -Force
 
+    # Configure ConvertConfig.ini for hands-free WIM generation (SkipISO=1 leaves ISOFOLDER intact)
     $configIni = Join-Path $uupDir "ConvertConfig.ini"
     if (-not (Test-Path -LiteralPath $configIni)) {
         throw "ConvertConfig.ini was not found inside the UUP dump package."
     }
 
+    Write-Info "Configuring ConvertConfig.ini (AddUpdates=1, Cleanup=1, SkipISO=1, AutoExit=1, wim2esd=0)..."
     Set-IniValue -FilePath $configIni -Key "AutoStart"  -Value "1"
-    Set-IniValue -FilePath $configIni -Key "AddUpdates" -Value $(if ($cfg.IncludeEsuUpdates) { "1" } else { "0" })
+    Set-IniValue -FilePath $configIni -Key "AddUpdates" -Value "1"
     Set-IniValue -FilePath $configIni -Key "Cleanup"    -Value "1"
     Set-IniValue -FilePath $configIni -Key "ResetBase"  -Value "0"
-    Set-IniValue -FilePath $configIni -Key "NetFx3"     -Value $(if ($cfg.IncludeNetFx3) { "1" } else { "0" })
+    Set-IniValue -FilePath $configIni -Key "NetFx3"     -Value $(if ($IncludeNetFx3) { "1" } else { "0" })
     Set-IniValue -FilePath $configIni -Key "wim2esd"    -Value "0"
     Set-IniValue -FilePath $configIni -Key "SkipISO"    -Value "1"
     Set-IniValue -FilePath $configIni -Key "AutoExit"   -Value "1"
 
     Write-Info "Running uup_download_windows.cmd (downloads ~3.5-5 GB from Microsoft and integrates ESU updates)..."
-    Write-Info "This typically takes 20-60 minutes depending on internet speed and disk I/O."
-
-    # Clear PSModulePath so child Windows PowerShell 5.1 initializes its native 5.1 modules cleanly
+    Write-Info "This typically takes 15-45 minutes depending on internet speed and disk I/O."
+    # Clear PSModulePath so child Windows PowerShell 5.1 (invoked by uup_download_windows.cmd)
+    # initializes its native 5.1 module path instead of inheriting PowerShell 7's module path.
     $savedPsModulePath = $env:PSModulePath
     try {
         Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
@@ -649,10 +726,12 @@ if ($ExistingIsoFolder) {
             -WorkingDirectory $uupDir `
             -Description "UUP dump download and conversion"
     } finally {
-        if ($null -ne $savedPsModulePath) { $env:PSModulePath = $savedPsModulePath }
+        if ($null -ne $savedPsModulePath) {
+            $env:PSModulePath = $savedPsModulePath
+        }
     }
 
-    # convert-UUP.cmd renames ISOFOLDER to the build label when SkipISO=1
+    # convert-UUP.cmd renames ISOFOLDER to the build label (e.g. 19045.xxxx..._X64FRE_EN-US) when SkipISO=1
     $isoFolder = Join-Path $uupDir "ISOFOLDER"
     if (-not (Test-Path -LiteralPath (Join-Path $isoFolder "sources\install.wim"))) {
         $foundWim = Get-ChildItem -LiteralPath $uupDir -Filter "install.wim" -Recurse -File -ErrorAction SilentlyContinue |
@@ -666,7 +745,7 @@ if ($ExistingIsoFolder) {
     }
     Write-Ok "UUP dump conversion complete. Updated ISOFOLDER ready at: $isoFolder"
 } else {
-    Write-Banner "Phase 1: Extracting Existing Local Base ISO"
+    Write-Step "Phase 1: Extracting Existing Base ISO"
 
     $BaseIsoPath = [System.IO.Path]::GetFullPath($BaseIsoPath)
     if (-not (Test-Path -LiteralPath $BaseIsoPath)) {
@@ -695,6 +774,7 @@ if ($ExistingIsoFolder) {
         Dismount-DiskImage -ImagePath $BaseIsoPath | Out-Null
     }
 
+    # Clear read-only flags copied from ISO media
     Get-ChildItem -LiteralPath $isoFolder -Recurse -Force | ForEach-Object {
         if ($_.Attributes -band [IO.FileAttributes]::ReadOnly) {
             $_.Attributes = $_.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
@@ -706,22 +786,23 @@ if ($ExistingIsoFolder) {
     if (-not (Test-Path -LiteralPath $wimPathCheck) -and (Test-Path -LiteralPath $esdPathCheck)) {
         Write-Info "Converting install.esd to install.wim..."
         $esdImages = Get-WindowsImage -ImagePath $esdPathCheck
-        $nameMap = @{
+        $proNameMap = @{
             "professional"  = "Windows 10 Pro"
             "core"          = "Windows 10 Home"
             "professionaln" = "Windows 10 Pro N"
             "coren"         = "Windows 10 Home N"
         }
-        $targetName = $nameMap[$cfg.Edition]
+        $targetName = $proNameMap[$Edition]
         $match = $esdImages | Where-Object { $_.ImageName -eq $targetName } | Select-Object -First 1
-        if ($match) {
-            Export-WindowsImage -SourceImagePath $esdPathCheck -SourceIndex $match.ImageIndex `
-                -DestinationImagePath $wimPathCheck -CompressionType Max | Out-Null
-        } else {
+        if (-not $match) {
+            Write-Warn "Edition '$targetName' not found by exact name in install.esd; exporting all indexes."
             foreach ($img in $esdImages) {
                 Export-WindowsImage -SourceImagePath $esdPathCheck -SourceIndex $img.ImageIndex `
                     -DestinationImagePath $wimPathCheck -CompressionType Max | Out-Null
             }
+        } else {
+            Export-WindowsImage -SourceImagePath $esdPathCheck -SourceIndex $match.ImageIndex `
+                -DestinationImagePath $wimPathCheck -CompressionType Max | Out-Null
         }
         Remove-Item -LiteralPath $esdPathCheck -Force
     }
@@ -735,80 +816,87 @@ if (-not (Test-Path -LiteralPath $installWim)) {
 
 #endregion
 
-#region Phase 2: Customize install.wim (Updates, Drivers, Wi-Fi Fix, Store Apps, Privacy/Debloat)
+#region Phase 2: Service install.wim (Extra ESU Packages, Strip Store Apps, Registry Policies)
 
-Write-Banner "Phase 2: Customizing install.wim"
+Write-Step "Phase 2: Customizing install.wim (Extra Updates, Store App Removal & Policies)"
 
 $extraPackages = @(Get-ChildItem -LiteralPath $ExtraUpdatesDir -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Extension -in @(".cab", ".msu") } |
     Sort-Object Name)
 
-$driverDirsToInject = [System.Collections.Generic.List[string]]::new()
-if ($cfg.IncludeRogXboxAllyDrivers -and (Test-Path -LiteralPath $rogDriversDir)) {
-    $driverDirsToInject.Add($rogDriversDir)
-}
-if ((Test-Path -LiteralPath $CustomDriversDir) -and (@(Get-ChildItem -LiteralPath $CustomDriversDir -Filter "*.inf" -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0)) {
-    $driverDirsToInject.Add($CustomDriversDir)
+if ($extraPackages.Count -gt 0) {
+    Write-Info "Found $($extraPackages.Count) extra update package(s) in ${ExtraUpdatesDir}:"
+    $extraPackages | ForEach-Object { Write-Info "  - $($_.Name)" }
+} else {
+    Write-Info "No extra .cab/.msu files in $ExtraUpdatesDir (using updates integrated by UUP dump)."
 }
 
-$keepPatterns = Get-KeepPatternsForProfile -ProfileName $cfg.StoreAppsProfile -CustomPatterns $cfg.CustomKeepAppPatterns
-$wimImages    = @(Get-WindowsImage -ImagePath $installWim)
+$wimImages = @(Get-WindowsImage -ImagePath $installWim)
 Write-Info "install.wim contains $($wimImages.Count) image index(es)."
 
-$hiveSoftware = "HKLM\Win10Offline_SOFTWARE"
 $hiveSystem   = "HKLM\Win10Offline_SYSTEM"
+$hiveSoftware = "HKLM\Win10Offline_SOFTWARE"
 $hiveDefault  = "HKLM\Win10Offline_DEFAULT"
+$hasStagedWifiFix = [bool]$IncludeRogXboxAllyWifiFix
+$optNeedsSpecialize = $false
+$optNeedsFirstLogon = $false
 
 foreach ($img in $wimImages) {
-    Write-Output ""
+    Write-Host ""
     Write-Info "Mounting index $($img.ImageIndex): $($img.ImageName)..."
     Mount-WindowsImage -ImagePath $installWim -Index $img.ImageIndex -Path $mountDir | Out-Null
 
     $commitChanges  = $false
-    $softwareLoaded = $false
     $systemLoaded   = $false
+    $softwareLoaded = $false
     $defaultLoaded  = $false
 
     try {
-        # 2A. Slipstream extra .cab / .msu updates from ExtraUpdates\
+        # 2A. Slipstream any additional .cab / .msu updates from ExtraUpdatesDir
         foreach ($pkg in $extraPackages) {
-            Write-Info "Integrating update package: $($pkg.Name)..."
+            Write-Info "Integrating package: $($pkg.Name)..."
             Add-WindowsPackage -Path $mountDir -PackagePath $pkg.FullName | Out-Null
             Write-Ok "Integrated: $($pkg.Name)"
         }
 
-        # 2B. Inject offline drivers (ROG Xbox Ally RC73YA + CustomDrivers\)
-        foreach ($drvDir in $driverDirsToInject) {
-            $infFiles = @(Get-ChildItem -LiteralPath $drvDir -Filter "*.inf" -Recurse -File | Sort-Object FullName)
-            Write-Info "Injecting $($infFiles.Count) driver INF(s) from $drvDir..."
-            $injected = 0
-            $skipped  = 0
-            foreach ($inf in $infFiles) {
-                try {
-                    Add-WindowsDriver -Path $mountDir -Driver $inf.FullName | Out-Null
-                    $injected++
-                    Write-Ok "  Injected driver: $($inf.Name)"
-                } catch {
-                    if ($inf.Name -match '^mtkwl') {
-                        throw "Critical MediaTek Wi-Fi driver '$($inf.FullName)' failed to integrate: $_"
+        # 2A-2. Inject offline drivers (e.g., MediaTek MT7922 WLAN / BT / ACX)
+        if ($DriversDir) {
+            $infFiles = @(Get-ChildItem -LiteralPath $DriversDir -Filter "*.inf" -Recurse -File | Sort-Object FullName)
+            if ($infFiles.Count -eq 0) {
+                Write-Warn "No .inf driver files found under $DriversDir."
+            } else {
+                Write-Info "Injecting $($infFiles.Count) driver INF(s) into install.wim..."
+                $injectedDrivers = 0
+                foreach ($inf in $infFiles) {
+                    try {
+                        Write-Info "  Adding driver: $($inf.FullName)"
+                        Add-WindowsDriver -Path $mountDir -Driver $inf.FullName | Out-Null
+                        Write-Ok "  Injected driver: $($inf.Name)"
+                        $injectedDrivers++
+                    } catch {
+                        # Fail hard if the primary MediaTek WLAN driver fails; warn on optional auxiliary INFs (e.g. Win11-only ACX)
+                        if ($inf.Name -match 'mtkwl|wlan|wifi') {
+                            throw "Critical Wi-Fi driver '$($inf.FullName)' failed to integrate: $_"
+                        }
+                        Write-Warn "  Skipped auxiliary driver '$($inf.Name)' (not applicable to this OS image): $($_.Exception.Message)"
                     }
-                    $skipped++
-                    Write-Warn "  Skipped '$($inf.Name)': $($_.Exception.Message)"
                 }
+                Write-Ok "Driver integration complete ($injectedDrivers/$($infFiles.Count) INF(s) added)."
             }
-            Write-Ok "Driver injection finished for ${drvDir}: $injected added, $skipped skipped."
         }
 
-        # 2C. Stage ROG Xbox Ally Win10 Wi-Fi Fix scripts
-        if ($cfg.IncludeRogXboxAllyWifiFix) {
-            Write-Info "Staging ROG Xbox Ally Win10 Wi-Fi fix scripts into image..."
+        # 2A-3. Stage ROG Xbox Ally Win10 Wi-Fi Fix scripts into image
+        if ($IncludeRogXboxAllyWifiFix) {
+            Write-Info "Staging ROG Xbox Ally Win10 Wi-Fi fix scripts into install.wim..."
             $setupFixDir = Join-Path $mountDir "Windows\Setup\Scripts\ROGXboxAlly-WiFi-Fix"
             $toolsFixDir = Join-Path $mountDir "ProgramData\ROGXboxAlly-Win10-WiFi-Fix\tools"
             New-Item -ItemType Directory -Path $setupFixDir -Force | Out-Null
             New-Item -ItemType Directory -Path $toolsFixDir -Force | Out-Null
+
             Copy-Item -Path (Join-Path $wifiFixStagingDir "*") -Destination $setupFixDir -Force
             Copy-Item -Path (Join-Path $wifiFixStagingDir "*") -Destination $toolsFixDir -Force
 
+            # Wrapper executed during specialize (with -NoRestart) and FirstLogonCommands (without -NoRestart)
             $runOnSetupCmd = @"
 @echo off
 setlocal
@@ -831,167 +919,158 @@ echo [%DATE% %TIME%] Stage=%STAGE% ExitCode=%ERRORLEVEL% >> "%LOG%"
 exit /b 0
 "@
             Set-Content -LiteralPath (Join-Path $setupFixDir "Run-OnSetup.cmd") -Value $runOnSetupCmd -Encoding ASCII
-            Write-Ok "Staged ROG Xbox Ally Wi-Fi fix scripts (runtime log: C:\Windows\Temp\ROGXboxAlly-WiFi-Fix.log)."
+            Write-Ok "Staged ROG Xbox Ally Wi-Fi fix scripts in image (log: C:\Windows\Temp\ROGXboxAlly-WiFi-Fix.log)."
         }
 
-        # 2D. Remove Provisioned Microsoft Store Apps according to profile
-        if ($cfg.StoreAppsProfile -ne "None") {
-            Write-Info "Applying Store App removal profile '$($cfg.StoreAppsProfile)'..."
-            $provisionedApps = @(Get-AppxProvisionedPackage -Path $mountDir)
-            $removedCount = 0
-            $keptCount    = 0
-            foreach ($app in $provisionedApps) {
-                if (Test-ShouldKeepApp -DisplayName $app.DisplayName -PackageName $app.PackageName -Patterns $keepPatterns) {
-                    $keptCount++
-                    Write-Info "  [KEEP]   $($app.DisplayName)"
-                } else {
-                    Write-Info "  [REMOVE] $($app.DisplayName)"
-                    Remove-AppxProvisionedPackage -Path $mountDir -PackageName $app.PackageName | Out-Null
-                    $removedCount++
-                }
+        # 2B. Remove provisioned Microsoft Store apps (keeping Store + core frameworks)
+        $effectiveKeepPatterns = @($KeepAppPatterns)
+        if ($UltraDebloat -and (-not $KeepDefender)) {
+            $effectiveKeepPatterns = @($effectiveKeepPatterns | Where-Object { $_ -ne '^Microsoft\.SecHealthUI$' })
+        }
+
+        Write-Info "Querying provisioned Microsoft Store apps..."
+        $provisionedApps = @(Get-AppxProvisionedPackage -Path $mountDir)
+        $removedCount = 0
+        $keptApps = [System.Collections.Generic.List[string]]::new()
+
+        foreach ($app in $provisionedApps) {
+            if (Test-ShouldKeepApp -DisplayName $app.DisplayName -PackageName $app.PackageName -Patterns $effectiveKeepPatterns) {
+                $keptApps.Add($app.DisplayName)
+                Write-Info "  [KEEP]   $($app.DisplayName)"
+            } else {
+                Write-Info "  [REMOVE] $($app.DisplayName) ($($app.PackageName))"
+                Remove-AppxProvisionedPackage -Path $mountDir -PackageName $app.PackageName | Out-Null
+                $removedCount++
             }
-            Write-Ok "Removed $removedCount provisioned Store app(s); kept $keptCount package(s)."
-        } else {
-            Write-Info "StoreAppsProfile = None; keeping all provisioned Store apps."
+        }
+        Write-Ok "Removed $removedCount provisioned Store app(s); kept $($keptApps.Count) essential package(s)."
+
+        # 2B-2. Ultra Debloat offline capabilities, optional features, OneDrive/Defender/Edge file removal
+        if ($UltraDebloat) {
+            Invoke-OfflineUltraDebloatPackages `
+                -MountDir $mountDir `
+                -RemoveDefender:(-not $KeepDefender) `
+                -RemoveOneDrive:(-not $KeepOneDrive) `
+                -RemoveEdge:(-not $KeepEdge)
         }
 
-        # 2E. Apply Offline Registry Policies (Privacy, Telemetry, Cortana, Ads, OneDrive, UI)
-        Write-Info "Loading offline registry hives (SOFTWARE, SYSTEM, Default\NTUSER.DAT)..."
-        Invoke-NativeChecked -FilePath "reg.exe" -ArgumentList @("load", $hiveSoftware, (Join-Path $mountDir "Windows\System32\config\SOFTWARE")) -Description "Load SOFTWARE hive"
-        $softwareLoaded = $true
-        Invoke-NativeChecked -FilePath "reg.exe" -ArgumentList @("load", $hiveSystem,   (Join-Path $mountDir "Windows\System32\config\SYSTEM"))   -Description "Load SYSTEM hive"
+        # 2B-3. Optional software offline integration (Terminal Canary, PowerShell Preview, Chrome)
+        if ($optionalSoftwarePackages) {
+            $optRes = Install-OfflineOptionalSoftware -MountDir $mountDir -Packages $optionalSoftwarePackages
+            if ($optRes.NeedsSpecialize) { $optNeedsSpecialize = $true }
+            if ($optRes.NeedsFirstLogon) { $optNeedsFirstLogon = $true }
+        }
+
+        # 2C. Apply offline registry policies (CloudContent, Stasix Ultra Performance, Ultra Debloat)
+        Write-Info "Loading offline registry hives (SYSTEM, SOFTWARE, Default NTUSER.DAT)..."
+
+        $offlineSystemFile   = Join-Path $mountDir "Windows\System32\config\SYSTEM"
+        $offlineSoftwareFile = Join-Path $mountDir "Windows\System32\config\SOFTWARE"
+        $offlineDefaultFile  = Join-Path $mountDir "Users\Default\NTUSER.DAT"
+
+        Invoke-NativeChecked -FilePath "reg.exe" -ArgumentList @("load", $hiveSystem, $offlineSystemFile) -Description "Load offline SYSTEM hive"
         $systemLoaded = $true
-        Invoke-NativeChecked -FilePath "reg.exe" -ArgumentList @("load", $hiveDefault,  (Join-Path $mountDir "Users\Default\NTUSER.DAT"))          -Description "Load Default NTUSER.DAT hive"
+
+        Invoke-NativeChecked -FilePath "reg.exe" -ArgumentList @("load", $hiveSoftware, $offlineSoftwareFile) -Description "Load offline SOFTWARE hive"
+        $softwareLoaded = $true
+
+        Invoke-NativeChecked -FilePath "reg.exe" -ArgumentList @("load", $hiveDefault, $offlineDefaultFile) -Description "Load offline Default NTUSER.DAT hive"
         $defaultLoaded = $true
 
-        # Consumer Features, Ads & Store App Auto-Reinstall Prevention
-        if ($cfg.DisableConsumerFeatures) {
-            Write-Info "Applying CloudContent & ContentDeliveryManager anti-bloat policies..."
-            $cc = "Registry::$hiveSoftware\Policies\Microsoft\Windows\CloudContent"
-            Set-RegistryValue -KeyPath $cc -Name "DisableWindowsConsumerFeatures" -Value 1
-            Set-RegistryValue -KeyPath $cc -Name "DisableSoftLanding"             -Value 1
-            Set-RegistryValue -KeyPath $cc -Name "DisableThirdPartySuggestions"   -Value 1
-            Set-RegistryValue -KeyPath $cc -Name "DisableTailoredExperiencesWithDiagnosticData" -Value 1
+        Write-Info "Applying offline registry policies (CloudContent & ContentDeliveryManager)..."
 
-            $cdmFlags = @(
-                "ContentDeliveryAllowed", "FeatureManagementEnabled", "OemPreInstalledAppsEnabled",
-                "PreInstalledAppsEnabled", "PreInstalledAppsEverEnabled", "RotatingLockScreenEnabled",
-                "RotatingLockScreenOverlayEnabled", "SilentInstalledAppsEnabled", "SoftLandingEnabled",
-                "SubscribedContentEnabled", "SystemPaneSuggestionsEnabled",
-                "SubscribedContent-310093Enabled", "SubscribedContent-338387Enabled",
-                "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled",
-                "SubscribedContent-338393Enabled", "SubscribedContent-353694Enabled",
-                "SubscribedContent-353696Enabled"
-            )
-            $cdmSw = "Registry::$hiveSoftware\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-            $cdmDu = "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-            foreach ($flag in $cdmFlags) {
-                Set-RegistryValue -KeyPath $cdmSw -Name $flag -Value 0
-                Set-RegistryValue -KeyPath $cdmDu -Name $flag -Value 0
-            }
-            # Disable Sync Provider Notifications (Explorer ads)
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "ShowSyncProviderNotifications" -Value 0
-            Write-Ok "Consumer features & silent app re-install disabled."
+        # Machine-wide CloudContent policies (stops consumer apps like Candy Crush, Spotify, etc.)
+        $cloudContentPolicy = "Registry::$hiveSoftware\Policies\Microsoft\Windows\CloudContent"
+        Set-RegistryDword -KeyPath $cloudContentPolicy -Name "DisableWindowsConsumerFeatures" -Value 1
+        Set-RegistryDword -KeyPath $cloudContentPolicy -Name "DisableSoftLanding"             -Value 1
+        Set-RegistryDword -KeyPath $cloudContentPolicy -Name "DisableThirdPartySuggestions"   -Value 1
+
+        # Machine-wide ContentDeliveryManager defaults
+        $cdmSoftware = "Registry::$hiveSoftware\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+        $cdmZeroValues = @(
+            "ContentDeliveryAllowed",
+            "FeatureManagementEnabled",
+            "OemPreInstalledAppsEnabled",
+            "PreInstalledAppsEnabled",
+            "PreInstalledAppsEverEnabled",
+            "RotatingLockScreenEnabled",
+            "RotatingLockScreenOverlayEnabled",
+            "SilentInstalledAppsEnabled",
+            "SoftLandingEnabled",
+            "SubscribedContentEnabled",
+            "SystemPaneSuggestionsEnabled",
+            "SubscribedContent-310093Enabled",
+            "SubscribedContent-338387Enabled",
+            "SubscribedContent-338388Enabled",
+            "SubscribedContent-338389Enabled",
+            "SubscribedContent-338393Enabled",
+            "SubscribedContent-353694Enabled",
+            "SubscribedContent-353696Enabled"
+        )
+        foreach ($valName in $cdmZeroValues) {
+            Set-RegistryDword -KeyPath $cdmSoftware -Name $valName -Value 0
         }
 
-        # Telemetry & Diagnostics
-        if ($cfg.DisableTelemetry) {
-            Write-Info "Applying Telemetry & Diagnostics privacy policies..."
-            $dc = "Registry::$hiveSoftware\Policies\Microsoft\Windows\DataCollection"
-            Set-RegistryValue -KeyPath $dc -Name "AllowTelemetry"               -Value 0
-            Set-RegistryValue -KeyPath $dc -Name "DoNotShowFeedbackNotifications" -Value 1
-            Set-RegistryValue -KeyPath $dc -Name "MaxTelemetryAllowed"          -Value 0
-
-            # App Compatibility Telemetry
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\AppCompat" -Name "AITEnable" -Value 0
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\AppCompat" -Name "DisableInventory" -Value 1
-
-            # Activity History / Timeline
-            $sysPol = "Registry::$hiveSoftware\Policies\Microsoft\Windows\System"
-            Set-RegistryValue -KeyPath $sysPol -Name "EnableActivityFeed"    -Value 0
-            Set-RegistryValue -KeyPath $sysPol -Name "PublishUserActivities" -Value 0
-            Set-RegistryValue -KeyPath $sysPol -Name "UploadUserActivities"  -Value 0
-
-            # Advertising ID & Feedback prompts (Default User + Machine)
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\AdvertisingInfo" -Name "DisabledByGroupPolicy" -Value 1
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 0
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Privacy" -Name "TailoredExperiencesWithDiagnosticDataEnabled" -Value 0
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Siuf\Rules" -Name "NumberOfSIUFInPeriod" -Value 0
-
-            # Disable DiagTrack & dmwappushservice in offline SYSTEM hive
-            foreach ($svc in @("DiagTrack", "dmwappushservice")) {
-                $svcKey = "Registry::$hiveSystem\ControlSet001\Services\$svc"
-                if (Test-Path -LiteralPath $svcKey) {
-                    Set-RegistryValue -KeyPath $svcKey -Name "Start" -Value 4
-                }
-            }
-            Write-Ok "Telemetry, DiagTrack, Advertising ID & Activity History disabled."
+        # Default User profile (inherited by every new user created during/after OOBE)
+        $cdmDefaultUser = "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+        foreach ($valName in $cdmZeroValues) {
+            Set-RegistryDword -KeyPath $cdmDefaultUser -Name $valName -Value 0
         }
 
-        # Cortana & Start Menu Web/Bing Search
-        if ($cfg.DisableCortanaAndWebSearch) {
-            Write-Info "Disabling Cortana and Start Menu Bing/Web search..."
-            $searchPol = "Registry::$hiveSoftware\Policies\Microsoft\Windows\Windows Search"
-            Set-RegistryValue -KeyPath $searchPol -Name "AllowCortana"             -Value 0
-            Set-RegistryValue -KeyPath $searchPol -Name "DisableWebSearch"         -Value 1
-            Set-RegistryValue -KeyPath $searchPol -Name "ConnectedSearchUseWeb"    -Value 0
-            Set-RegistryValue -KeyPath $searchPol -Name "AllowSearchToUseLocation" -Value 0
+        Write-Ok "Base CloudContent & ContentDeliveryManager policies applied."
 
-            $duSearch = "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Search"
-            Set-RegistryValue -KeyPath $duSearch -Name "BingSearchEnabled" -Value 0
-            Set-RegistryValue -KeyPath $duSearch -Name "CortanaConsent"    -Value 0
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Policies\Microsoft\Windows\Explorer" -Name "DisableSearchBoxSuggestions" -Value 1
-            Write-Ok "Cortana & Start Menu web search disabled."
+        # 2C-2. Stasix Ultra Performance offline registry & service tuning
+        if ($ApplyStasixUltraPerformance) {
+            Invoke-OfflineStasixUltraPerformance `
+                -MountDir $mountDir `
+                -HiveSystem $hiveSystem `
+                -HiveSoftware $hiveSoftware `
+                -HiveDefault $hiveDefault `
+                -DisableDefender:(-not $KeepDefender)
         }
 
-        # News & Interests (Taskbar Feeds) & Meet Now
-        if ($cfg.DisableNewsAndMeetNow) {
-            Write-Info "Disabling News & Interests (Feeds) and Meet Now..."
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\Windows Feeds" -Name "EnableFeeds" -Value 0
-            # Use Default User Policies\Explorer (HKLM\SOFTWARE\...\Policies\Explorer is TrustedInstaller-owned offline)
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer" -Name "HideSCAMeetNow" -Value 1
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Feeds" -Name "ShellFeedsTaskbarViewMode" -Value 2
-            Write-Ok "News & Interests and Meet Now disabled."
+        # 2C-3. Ultra Debloat offline registry policies (applied after Stasix so Defender/Edge removals finalize)
+        if ($UltraDebloat) {
+            Invoke-OfflineUltraDebloatRegistry `
+                -HiveSystem $hiveSystem `
+                -HiveSoftware $hiveSoftware `
+                -HiveDefault $hiveDefault `
+                -RemoveDefender:(-not $KeepDefender) `
+                -RemoveOneDrive:(-not $KeepOneDrive) `
+                -RemoveEdge:(-not $KeepEdge)
         }
 
-        # OneDrive auto-install & sync
-        if ($cfg.DisableOneDrive) {
-            Write-Info "Disabling OneDrive auto-setup & sync..."
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\OneDrive" -Name "DisableFileSyncNGSC" -Value 1
-            $duRun = "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Run"
-            if (Test-Path -LiteralPath $duRun) {
-                Remove-ItemProperty -Path $duRun -Name "OneDriveSetup" -ErrorAction SilentlyContinue
-            }
-            Write-Ok "OneDrive auto-setup disabled."
+        # 2C-3b. Add PowerShell Preview to offline system PATH & App Paths
+        if ($IncludePowerShellPreview) {
+            Add-OfflinePowerShellPreviewPath -HiveSystem $hiveSystem -HiveSoftware $hiveSoftware
         }
 
-        # Windows Error Reporting
-        if ($cfg.DisableErrorReporting) {
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\Windows Error Reporting" -Name "Disabled" -Value 1
-            Write-Ok "Windows Error Reporting disabled."
+        # Unload hives before staging scripts / DISM cleanup / dismount
+        Dismount-OfflineRegistryHive -HiveMountKey $hiveDefault
+        $defaultLoaded = $false
+        Dismount-OfflineRegistryHive -HiveMountKey $hiveSoftware
+        $softwareLoaded = $false
+        Dismount-OfflineRegistryHive -HiveMountKey $hiveSystem
+        $systemLoaded = $false
+
+        # 2C-4. Stage online setup scripts (executed via autounattend.xml in specialize & FirstLogonCommands)
+        if ($UltraDebloat) {
+            Install-UltraDebloatOnlineScripts `
+                -MountDir $mountDir `
+                -RemoveDefender:(-not $KeepDefender) `
+                -RemoveOneDrive:(-not $KeepOneDrive) `
+                -RemoveEdge:(-not $KeepEdge)
+        }
+        if ($ApplyStasixUltraPerformance) {
+            Install-StasixUltraPerfOnlineScripts -MountDir $mountDir
         }
 
-        # Optional Xbox Game Bar / Game DVR
-        if ($cfg.DisableGameDvr) {
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\GameDVR" -Name "AllowGameDVR" -Value 0
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\GameDVR" -Name "AppCaptureEnabled" -Value 0
-            Set-RegistryValue -KeyPath "Registry::$hiveDefault\System\GameConfigStore" -Name "GameDVR_Enabled" -Value 0
-            Write-Ok "Xbox Game Bar / Game DVR disabled."
+        if (-not $hasStagedWifiFix -and (Test-Path -LiteralPath (Join-Path $mountDir "Windows\Setup\Scripts\ROGXboxAlly-WiFi-Fix\Run-OnSetup.cmd"))) {
+            $hasStagedWifiFix = $true
+            Write-Info "Detected existing ROG Xbox Ally Wi-Fi fix scripts in base image; preserving autounattend.xml entries."
         }
 
-        # UI Polish
-        if ($cfg.UiShowFileExtensions) {
-            $expAdv = "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-            Set-RegistryValue -KeyPath $expAdv -Name "HideFileExt" -Value 0
-            Set-RegistryValue -KeyPath $expAdv -Name "LaunchTo"    -Value 1
-            Write-Ok "UI polish applied (Show file extensions, Explorer opens to This PC)."
-        }
-
-        # Unload all hives cleanly before DISM cleanup/commit
-        Dismount-OfflineRegistryHive -HiveMountKey $hiveDefault;  $defaultLoaded  = $false
-        Dismount-OfflineRegistryHive -HiveMountKey $hiveSystem;   $systemLoaded   = $false
-        Dismount-OfflineRegistryHive -HiveMountKey $hiveSoftware; $softwareLoaded = $false
-
+        # 2D. Run component cleanup if extra updates were added
         if ($extraPackages.Count -gt 0) {
             Write-Info "Running DISM StartComponentCleanup..."
             Invoke-NativeChecked -FilePath "dism.exe" `
@@ -1001,19 +1080,30 @@ exit /b 0
 
         $commitChanges = $true
     } finally {
-        if ($defaultLoaded)  { try { Dismount-OfflineRegistryHive -HiveMountKey $hiveDefault }  catch { Write-Warn $_ } }
-        if ($systemLoaded)   { try { Dismount-OfflineRegistryHive -HiveMountKey $hiveSystem }   catch { Write-Warn $_ } }
-        if ($softwareLoaded) { try { Dismount-OfflineRegistryHive -HiveMountKey $hiveSoftware } catch { Write-Warn $_ } }
+        if ($defaultLoaded) {
+            try { Dismount-OfflineRegistryHive -HiveMountKey $hiveDefault } catch { Write-Warn $_ }
+        }
+        if ($softwareLoaded) {
+            try { Dismount-OfflineRegistryHive -HiveMountKey $hiveSoftware } catch { Write-Warn $_ }
+        }
+        if ($systemLoaded) {
+            try { Dismount-OfflineRegistryHive -HiveMountKey $hiveSystem } catch { Write-Warn $_ }
+        }
 
         if ($commitChanges) {
             Write-Info "Saving and dismounting index $($img.ImageIndex)..."
             Dismount-WindowsImage -Path $mountDir -Save | Out-Null
             Write-Ok "Committed changes to index $($img.ImageIndex)."
 
+            # Read final committed OS version for output filename
             try {
                 $imgDetails = Get-WindowsImage -ImagePath $installWim -Index $img.ImageIndex
-                if ($imgDetails.Version) { $detectedBuild = $imgDetails.Version }
-            } catch {}
+                if ($imgDetails.Version) {
+                    $detectedBuild = $imgDetails.Version
+                }
+            } catch {
+                # Non-fatal; keep previously detected build string
+            }
         } else {
             Write-Warn "Error encountered; discarding mount at $mountDir..."
             Dismount-WindowsImage -Path $mountDir -Discard | Out-Null
@@ -1023,22 +1113,24 @@ exit /b 0
 
 #endregion
 
-#region Phase 3: Optimize Image Storage (WIM Re-Export or ESD Compression)
+#region Phase 3: Re-export install.wim to Reclaim Space (or Convert to ESD)
 
-Write-Banner "Phase 3: Optimizing Image Storage"
+Write-Step "Phase 3: Optimizing Image Storage"
 
 $sourcesDir = Join-Path $isoFolder "sources"
-if ($cfg.ConvertToEsd) {
+if ($ConvertToEsd) {
     $targetImage = Join-Path $sourcesDir "install.esd"
     $compression = "Recovery"
-    Write-Info "Exporting and compressing to install.esd (Recovery compression — several minutes)..."
+    Write-Info "Exporting and compressing to install.esd (Recovery compression — this takes several minutes)..."
 } else {
     $targetImage = Join-Path $sourcesDir "install.optimized.wim"
     $compression = "Max"
-    Write-Info "Re-exporting install.wim with Max compression to reclaim space..."
+    Write-Info "Re-exporting install.wim with Max compression to reclaim deleted Store app space..."
 }
 
-if (Test-Path -LiteralPath $targetImage) { Remove-Item -LiteralPath $targetImage -Force }
+if (Test-Path -LiteralPath $targetImage) {
+    Remove-Item -LiteralPath $targetImage -Force
+}
 
 $beforeMB = [math]::Round((Get-Item -LiteralPath $installWim).Length / 1MB, 1)
 foreach ($img in $wimImages) {
@@ -1047,83 +1139,164 @@ foreach ($img in $wimImages) {
 }
 
 Remove-Item -LiteralPath $installWim -Force
-if (-not $cfg.ConvertToEsd) {
+if (-not $ConvertToEsd) {
     Rename-Item -LiteralPath $targetImage -NewName "install.wim"
     $finalImagePath = $installWim
 } else {
     $finalImagePath = $targetImage
 }
+
 $afterMB = [math]::Round((Get-Item -LiteralPath $finalImagePath).Length / 1MB, 1)
 Write-Ok "Image optimized: $beforeMB MB -> $afterMB MB ($(Split-Path $finalImagePath -Leaf))"
 
 #endregion
 
-#region Phase 4: Master Final Bootable BIOS + UEFI ISO
+#region Phase 4: Build Final Bootable BIOS + UEFI ISO
 
-Write-Banner "Phase 4: Building Bootable BIOS + UEFI ISO"
+Write-Step "Phase 4: Building Bootable BIOS + UEFI ISO"
 
-if ($cfg.IncludeRogXboxAllyWifiFix) {
-    $autounattendXml = @"
-<?xml version="1.0" encoding="utf-8"?>
-<unattend xmlns="urn:schemas-microsoft-com:unattend">
-    <settings pass="specialize">
-        <component name="Microsoft-Windows-Deployment" processorArchitecture="$($cfg.Arch)" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
-            <RunSynchronous>
-                <RunSynchronousCommand wcm:action="add">
-                    <Order>1</Order>
-                    <Description>Apply ROG Xbox Ally Win10 MediaTek Wi-Fi Fix (specialize)</Description>
-                    <Path>cmd.exe /c "%SystemRoot%\Setup\Scripts\ROGXboxAlly-WiFi-Fix\Run-OnSetup.cmd" specialize</Path>
-                </RunSynchronousCommand>
-            </RunSynchronous>
-        </component>
-    </settings>
-    <settings pass="oobeSystem">
-        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="$($cfg.Arch)" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
-            <FirstLogonCommands>
-                <SynchronousCommand wcm:action="add">
-                    <Order>1</Order>
-                    <Description>Verify and Apply ROG Xbox Ally Win10 MediaTek Wi-Fi Fix (first logon)</Description>
-                    <CommandLine>cmd.exe /c "%SystemRoot%\Setup\Scripts\ROGXboxAlly-WiFi-Fix\Run-OnSetup.cmd" firstlogon</CommandLine>
-                </SynchronousCommand>
-            </FirstLogonCommands>
-        </component>
-    </settings>
-</unattend>
-"@
-    Set-Content -LiteralPath (Join-Path $isoFolder "autounattend.xml") -Value $autounattendXml -Encoding UTF8
-    Write-Ok "Added minimal autounattend.xml to ISO root (runs Wi-Fi fix in specialize & FirstLogonCommands)."
+$specializeCmds = [System.Collections.Generic.List[hashtable]]::new()
+$firstLogonCmds = [System.Collections.Generic.List[hashtable]]::new()
+
+if ($UltraDebloat) {
+    $specializeCmds.Add(@{
+        Description = "Apply Ultra Debloat scheduled task cleanup (specialize)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\UltraDebloat\Run-OnSetup.cmd" specialize'
+    })
+    $firstLogonCmds.Add(@{
+        Description = "Apply Ultra Debloat user sweep (first logon)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\UltraDebloat\Run-OnSetup.cmd" firstlogon'
+    })
 }
 
-$isoTool = Ensure-IsoMasteringTool -UupDir $uupDir
+if ($ApplyStasixUltraPerformance) {
+    $specializeCmds.Add(@{
+        Description = "Apply Stasix Ultra Performance power, NTFS, BCD, and firewall tweaks (specialize)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\Stasix-UltraPerf\Run-OnSetup.cmd" specialize'
+    })
+    $firstLogonCmds.Add(@{
+        Description = "Apply Stasix Ultra Performance user, NVIDIA DRS, and BIOS tweaks (first logon)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\Stasix-UltraPerf\Run-OnSetup.cmd" firstlogon'
+    })
+}
+
+# Run ROG Xbox Ally Wi-Fi fix AFTER Stasix Ultra Performance so -ApplyToAllPowerPlans covers Stasix's Ultimate Performance scheme too
+if ($hasStagedWifiFix) {
+    $specializeCmds.Add(@{
+        Description = "Apply ROG Xbox Ally Win10 MediaTek Wi-Fi Fix (specialize)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\ROGXboxAlly-WiFi-Fix\Run-OnSetup.cmd" specialize'
+    })
+    $firstLogonCmds.Add(@{
+        Description = "Verify and Apply ROG Xbox Ally Win10 MediaTek Wi-Fi Fix (first logon)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\ROGXboxAlly-WiFi-Fix\Run-OnSetup.cmd" firstlogon'
+    })
+}
+
+if ($optNeedsSpecialize) {
+    $specializeCmds.Add(@{
+        Description = "Install optional software (specialize)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\OptionalSoftware\Run-OnSetup.cmd" specialize'
+    })
+}
+if ($optNeedsFirstLogon) {
+    $firstLogonCmds.Add(@{
+        Description = "Install optional software (first logon)"
+        Command     = 'cmd.exe /c "%SystemRoot%\Setup\Scripts\OptionalSoftware\Run-OnSetup.cmd" firstlogon'
+    })
+}
+
+if ($specializeCmds.Count -gt 0 -or $firstLogonCmds.Count -gt 0) {
+    # Minimal autounattend.xml that preserves normal Windows Setup & OOBE while guaranteeing
+    # staged scripts execute even on OEM ACPI MSDM-licensed devices (where SetupComplete.cmd is skipped).
+    $unattendBody = [System.Text.StringBuilder]::new()
+    [void]$unattendBody.AppendLine('<?xml version="1.0" encoding="utf-8"?>')
+    [void]$unattendBody.AppendLine('<unattend xmlns="urn:schemas-microsoft-com:unattend">')
+
+    if ($specializeCmds.Count -gt 0) {
+        [void]$unattendBody.AppendLine('    <settings pass="specialize">')
+        [void]$unattendBody.AppendLine("        <component name=`"Microsoft-Windows-Deployment`" processorArchitecture=`"$Arch`" publicKeyToken=`"31bf3856ad364e35`" language=`"neutral`" versionScope=`"nonSxS`" xmlns:wcm=`"http://schemas.microsoft.com/WMIConfig/2002/State`" xmlns:xsi=`"http://www.w3.org/2001/XMLSchema-instance`">")
+        [void]$unattendBody.AppendLine('            <RunSynchronous>')
+        $order = 1
+        foreach ($item in $specializeCmds) {
+            $desc = [System.Security.SecurityElement]::Escape($item.Description)
+            $cmd  = [System.Security.SecurityElement]::Escape($item.Command)
+            [void]$unattendBody.AppendLine('                <RunSynchronousCommand wcm:action="add">')
+            [void]$unattendBody.AppendLine("                    <Order>$order</Order>")
+            [void]$unattendBody.AppendLine("                    <Description>$desc</Description>")
+            [void]$unattendBody.AppendLine("                    <Path>$cmd</Path>")
+            [void]$unattendBody.AppendLine('                </RunSynchronousCommand>')
+            $order++
+        }
+        [void]$unattendBody.AppendLine('            </RunSynchronous>')
+        [void]$unattendBody.AppendLine('        </component>')
+        [void]$unattendBody.AppendLine('    </settings>')
+    }
+
+    if ($firstLogonCmds.Count -gt 0) {
+        [void]$unattendBody.AppendLine('    <settings pass="oobeSystem">')
+        [void]$unattendBody.AppendLine("        <component name=`"Microsoft-Windows-Shell-Setup`" processorArchitecture=`"$Arch`" publicKeyToken=`"31bf3856ad364e35`" language=`"neutral`" versionScope=`"nonSxS`" xmlns:wcm=`"http://schemas.microsoft.com/WMIConfig/2002/State`" xmlns:xsi=`"http://www.w3.org/2001/XMLSchema-instance`">")
+        [void]$unattendBody.AppendLine('            <FirstLogonCommands>')
+        $order = 1
+        foreach ($item in $firstLogonCmds) {
+            $desc = [System.Security.SecurityElement]::Escape($item.Description)
+            $cmd  = [System.Security.SecurityElement]::Escape($item.Command)
+            [void]$unattendBody.AppendLine('                <SynchronousCommand wcm:action="add">')
+            [void]$unattendBody.AppendLine("                    <Order>$order</Order>")
+            [void]$unattendBody.AppendLine("                    <Description>$desc</Description>")
+            [void]$unattendBody.AppendLine("                    <CommandLine>$cmd</CommandLine>")
+            [void]$unattendBody.AppendLine('                </SynchronousCommand>')
+            $order++
+        }
+        [void]$unattendBody.AppendLine('            </FirstLogonCommands>')
+        [void]$unattendBody.AppendLine('        </component>')
+        [void]$unattendBody.AppendLine('    </settings>')
+    }
+
+    [void]$unattendBody.AppendLine('</unattend>')
+    $autounattendPath = Join-Path $isoFolder "autounattend.xml"
+    Set-Content -LiteralPath $autounattendPath -Value $unattendBody.ToString() -Encoding UTF8
+    Write-Ok "Added minimal autounattend.xml to ISO root ($($specializeCmds.Count) specialize + $($firstLogonCmds.Count) FirstLogon commands)."
+}
+
+$isoTool = Find-IsoMasteringTool -UupDir $uupDir
+if (-not $isoTool) {
+    throw @"
+Could not locate cdimage.exe or oscdimg.exe.
+When using -BaseIsoPath without UUP dump, install the Windows ADK (Deployment Tools)
+so oscdimg.exe is available, or place cdimage.exe in your PATH.
+"@
+}
 Write-Info "Using ISO mastering tool: $isoTool"
 
 $etfsboot = Join-Path $isoFolder "boot\etfsboot.com"
 $efisys   = Join-Path $isoFolder "efi\microsoft\boot\efisys.bin"
+
 if (-not (Test-Path -LiteralPath $etfsboot)) { throw "Missing BIOS boot sector: $etfsboot" }
 if (-not (Test-Path -LiteralPath $efisys))   { throw "Missing UEFI boot image: $efisys" }
 
-$safeBuild  = ($detectedBuild -replace '[^0-9A-Za-z._-]', '')
-$editionTag = switch ($cfg.Edition) {
+$safeBuild = ($detectedBuild -replace '[^0-9A-Za-z._-]', '')
+$editionTag = switch ($Edition) {
     "professional"  { "Pro" }
     "core"          { "Home" }
     "professionaln" { "ProN" }
     "coren"         { "HomeN" }
-    default         { $cfg.Edition }
+    default         { $Edition }
 }
-
-$suffix = if ($cfg.OutputTag) {
-    $cfg.OutputTag
+$baseProfileTag = if ($UltraDebloat) { "UltraDebloat" } else { "NoStoreApps" }
+if ($OutputTag) {
+    $extraTag = $OutputTag
 } else {
-    $parts = [System.Collections.Generic.List[string]]::new()
-    if ($cfg.StoreAppsProfile -ne "None") { $parts.Add("Debloated") }
-    if ($cfg.IncludeRogXboxAllyDrivers)   { $parts.Add("ROGAllyDrivers") }
-    elseif ($cfg.IncludeRogXboxAllyWifiFix) { $parts.Add("ROGAllyWiFi") }
-    if ($parts.Count -gt 0) { "_" + ($parts -join "_") } else { "" }
+    $tagParts = [System.Collections.Generic.List[string]]::new()
+    if ($ApplyStasixUltraPerformance) { $tagParts.Add("StasixUltraPerf") }
+    if ($IncludeRogXboxAllyWifiFix)   { $tagParts.Add("ROGAllyWiFi") }
+    $extraTag = if ($tagParts.Count -gt 0) { "_" + ($tagParts -join "_") } else { "" }
 }
-
-$isoFileName = "Win10_22H2_${safeBuild}_${editionTag}_$($cfg.Arch)_$($cfg.Language)${suffix}.iso"
+$isoFileName = "Win10_22H2_${safeBuild}_${editionTag}_${Arch}_${Language}_${baseProfileTag}${extraTag}.iso"
 $outputIso   = Join-Path $OutputDir $isoFileName
-if (Test-Path -LiteralPath $outputIso) { Remove-Item -LiteralPath $outputIso -Force }
+
+if (Test-Path -LiteralPath $outputIso) {
+    Remove-Item -LiteralPath $outputIso -Force
+}
 
 $volumeLabel = "WIN10_22H2_ESU"
 $bootDataArg = "-bootdata:2#p0,e,b$etfsboot#pEF,e,b$efisys"
@@ -1132,9 +1305,9 @@ Invoke-NativeChecked -FilePath $isoTool `
     -ArgumentList @($bootDataArg, "-o", "-m", "-u2", "-udfver102", "-l$volumeLabel", $isoFolder, $outputIso) `
     -Description "ISO mastering"
 
-$isoItem   = Get-Item -LiteralPath $outputIso
+$isoItem = Get-Item -LiteralPath $outputIso
 $isoSizeGB = [math]::Round($isoItem.Length / 1GB, 2)
-$isoHash   = (Get-FileHash -LiteralPath $outputIso -Algorithm SHA256).Hash
+$isoHash = (Get-FileHash -LiteralPath $outputIso -Algorithm SHA256).Hash
 
 if (-not $SkipCleanupWorkDir) {
     Write-Info "Cleaning up working directory: $WorkDir"
@@ -1143,12 +1316,28 @@ if (-not $SkipCleanupWorkDir) {
     Write-Info "Keeping working directory (-SkipCleanupWorkDir specified): $WorkDir"
 }
 
-Write-Banner "Build Complete"
+Write-Step "Build Complete"
 Write-Ok "Output ISO : $outputIso"
 Write-Ok "Size       : $isoSizeGB GB"
 Write-Ok "SHA-256    : $isoHash"
-Write-Output ""
-Write-Info "Flash to USB with Rufus (NTFS + UEFI:NTFS if >4 GB install.wim, or FAT32 if built with ConvertToEsd) or Ventoy."
-Write-Info "Note: ESU updates up to this build are integrated offline. Continuing to receive future monthly ESU updates via Windows Update requires a valid ESU enrollment/license."
+
+if ($CreateUsb) {
+    Write-Step "Phase 5: Creating Bootable USB Stick"
+    $usbScript = Join-Path $PSScriptRoot "Write-BootableUsb.ps1"
+    $usbParams = @{
+        IsoPath          = $outputIso
+        DiskNumber       = $UsbDiskNumber
+        PartitionScheme  = $UsbPartitionScheme
+        VolumeLabel      = $UsbVolumeLabel
+        UseDualPartition = [bool]$UsbUseDualPartition
+        Force            = [bool]$ForceUsbFormat
+    }
+    & $usbScript @usbParams
+}
+
+Write-Host ""
+Write-Info "Note: The latest ESU updates are integrated offline into this ISO."
+Write-Info "To continue receiving future monthly ESU updates via Windows Update after"
+Write-Info "installation, the installed PC must be enrolled in Windows 10 ESU with a valid license."
 
 #endregion

@@ -1,139 +1,126 @@
-# ROG Xbox Ally (2025) — Customizable Windows 10 (ESU) ISO Builder
+# Windows 10 22H2 (ESU + Ultra Debloat + Stasix Ultra Performance) ISO & USB Builder
 
-An interactive & scriptable PowerShell builder that creates a clean, fully updated, bootable **Windows 10 22H2** ISO customized for the **ASUS ROG Xbox Ally (`RC73YA`, 2025)** — or any Windows 10 PC.
+Automates building a clean, ultra-tuned, bootable **Windows 10 Pro (22H2, x64, en-US)** ISO **and** writing it directly to a bootable UEFI + BIOS USB stick without Rufus:
 
-> **No proprietary binaries are redistributed.** This repository downloads official Windows 10 + ESU packages directly from Microsoft's Windows Update servers (via [UUP dump](https://uupdump.net/)), official `RC73YA` hardware drivers directly from ASUS's support CDN (`dlcdnets.asus.com`), and the Windows 10 MediaTek Wi-Fi drop fix directly from [`freshdex/rog-xbox-ally-win10-wifi-fix`](https://github.com/freshdex/rog-xbox-ally-win10-wifi-fix).
-
----
-
-## Key Features
-
-- **Latest Windows 10 22H2 + Extended Security Updates (ESU):**
-  - Automatically queries UUP dump for the latest Windows 10 22H2 (`19045.xxxx`) build and integrates all latest updates (SSU, 22H2 Enablement, Setup DU, SafeOS/WinRE DU, and latest monthly ESU Cumulative Update).
-  - Supports pinning a specific build (`-BuildNumber "19045.7940"`), starting from an existing local Windows 10 ISO (`-BaseIsoPath`), slipstreaming extra `.msu`/`.cab` packages via `ExtraUpdates\`, optional `.NET Framework 3.5`, and optional `install.esd` compression for FAT32 UEFI USB drives.
-- **All Official ASUS ROG Xbox Ally (`RC73YA`) Hardware Drivers:**
-  - Queries ASUS's official support API, downloads the latest driver wrappers from `dlcdnets.asus.com`, extracts the raw `.inf`/`.sys`/`.cat` files safely using 7-Zip parser mode (`-t#`) **without executing any vendor `.exe` on your host PC**, deduplicates overlapping bundles, and injects them offline into `install.wim`:
-    - MediaTek MT7922 / RZ616 Wi-Fi 6E, Bluetooth & ACX
-    - AMD Chipset (`GPIO2`, `I2C`, `MicroPEP`, `PCI`, `PPM`, `PSP`, `SMBus`, `UART`)
-    - AMD Radeon Graphics + HDMI Audio + I2C
-    - Realtek Audio + TI Smart Amplifier (Speakers) + Dolby Atmos
-    - Realtek & Genesys SD Card Readers
-    - TDK & Bosch G-Sensors
-    - ASUS Joystick & ROG Raikiri Pro Controller
-    - Focal & EGIS Fingerprint Sensors
-    - ASUS System Control Interface v3 & Armoury Crate Control Interface
-- **Integrated Windows 10 MediaTek Wi-Fi Drop Fix:**
-  - Automatically embeds [`freshdex/rog-xbox-ally-win10-wifi-fix`](https://github.com/freshdex/rog-xbox-ally-win10-wifi-fix) into `C:\Windows\Setup\Scripts\ROGXboxAlly-WiFi-Fix\` (and a copy in `C:\ProgramData\ROGXboxAlly-Win10-WiFi-Fix\tools\` for status/rollback).
-  - Adds a minimal `autounattend.xml` (`specialize` + `FirstLogonCommands`) so the fix runs automatically **even on OEM ACPI MSDM-licensed ROG Xbox Ally hardware** (where Windows Setup skips `SetupComplete.cmd`), while keeping normal Windows Setup and OOBE screens intact.
-- **Full Interactive Debloat & Privacy Customization:**
-  - **Microsoft Store App Removal Profiles:**
-    - `KeepStoreOnly` *(recommended)* — strips all consumer/bloat Store apps while keeping Microsoft Store, StorePurchaseApp, App Installer (`winget`), Windows Security UI, and core runtime frameworks (`VCLibs`, `NET.Native`, `UI.Xaml`)
-    - `RemoveAllIncludingStore` — removes Microsoft Store itself too (keeps only `SecHealthUI` + runtime frameworks)
-    - `KeepEssentialUtilities` — keeps Store + Calculator, Photos, Snip & Sketch, Notepad, Paint
-    - `None` — keeps all default Store apps
-  - **Disable Telemetry & Diagnostics** (`AllowTelemetry=0`, disables `DiagTrack` and `dmwappushservice`, disables Advertising ID, Activity History / Timeline, AppCompat Telemetry, Tailored Experiences, Feedback prompts)
-  - **Disable Cortana & Start Menu Web/Bing Search**
-  - **Disable Consumer Features, Ads & Silent Store App Re-installs** (`CloudContent` + `ContentDeliveryManager` in both `SOFTWARE` and `Users\Default\NTUSER.DAT`)
-  - **Disable Taskbar News & Interests (Feeds) & Meet Now**
-  - **Disable OneDrive Auto-Setup & Sync**
-  - **Disable Windows Error Reporting**
-  - **Optional: Disable Xbox Game Bar / Game DVR** *(kept enabled by default for handheld gaming)*
-  - **Optional: UI Polish** (show file extensions, open File Explorer to *This PC*)
+1. Pulls the latest **Windows 10 22H2 (19045.xxxx)** build with **Extended Security Updates (ESU)** integrated directly from Microsoft's Windows Update servers via [UUP dump](https://uupdump.net/) (or customizes an existing `-BaseIsoPath`).
+2. Optionally slipstreams extra `.msu` / `.cab` packages from `ExtraUpdates\` and offline drivers from `-DriversDir`.
+3. Strips provisioned Microsoft Store bloat apps while keeping **Microsoft Store**, **App Installer**, and core runtime frameworks (`VCLibs`, `UI.Xaml`, `NET.Native`).
+4. **Stasix Ultra Performance (`-ApplyStasixUltraPerformance`)** — applies every Ultra Performance & Optimizer tweak from Stasix offline into `install.wim` plus staged `specialize` / `FirstLogonCommands` scripts.
+5. **Ultra Debloat (`-UltraDebloat`)** — fully removes **OneDrive**, **Microsoft Defender** (services, `WdFilter`/`WdBoot` kernel drivers, binaries, Tamper Protection, Security Center UI), **Microsoft Edge** browser/updater, bloated Windows capabilities & optional features, telemetry, ads, Cortana, News & Interests, Meet Now, and telemetry/Defender scheduled tasks.
+6. **Native Bootable USB Creator (`Write-BootableUsb.ps1` / `-CreateUsb`)** — replaces Rufus completely using native Windows Storage, DISM (`/Split-Image` for >4 GB `install.wim`), Robocopy, and `bootsect.exe` with full **UEFI Secure Boot ON** + **Legacy BIOS** support.
 
 ---
 
 ## Requirements
 
-- Windows 10 or Windows 11 (64-bit) build host
-- **Administrator privileges** (required by DISM to mount/service `install.wim`)
-- **25 GB+ free disk space** on the drive where you clone/extract this repo
-- **7-Zip** installed (needed to safely unpack ASUS driver `.exe` packages without running them):
-  ```powershell
-  winget install --id 7zip.7zip -e
-  ```
-- **No spaces in the folder path** (e.g., `C:\rog-xbox-ally-win10-iso-builder`) — required by UUP dump and `cdimage.exe`
+- Windows 10 or Windows 11 host machine
+- **PowerShell running as Administrator**
+- **25 GB+ free disk space** on the drive hosting `work\` and `output\`
+- For USB creation: an **8 GB+ USB flash drive** (works with >32 GB USB drives and >4 GB `install.wim` automatically)
 
 ---
 
 ## Quick Start
 
-### Option 1 — Interactive Wizard (Recommended)
-1. Clone or download this repository to a path with **no spaces** (e.g., `C:\rog-xbox-ally-win10-iso-builder`).
-2. Double-click **`Start-Builder.bat`** and accept the Administrator (UAC) prompt.
-3. Choose a preset or customize every single option interactively, review the summary, and confirm.
-4. Your finished bootable ISO and SHA-256 hash will be saved in `output\`.
+### 0. Graphical Interface (Double-Click — Recommended)
+Double-click **`Win10-ISO-Builder-GUI.bat`** (auto-elevates via UAC with no lingering console window). Features a dark-mode WPF interface with quick presets (`Ultimate Gaming`, `Fast Local ISO`, `Minimal ESU`), all ISO / Debloat / Stasix Ultra Performance / Drivers / Optional Software / Bootable USB controls, live command preview, streaming real-time log output, cancel button, and standalone USB flashing.
 
-### Option 2 — Unattended Build via Preset JSON
-Open an **elevated PowerShell** prompt:
+### 0b. Interactive Batch Menu (Console)
+Double-click **`Win10-ISO-Builder.bat`** for the keyboard-driven console launcher covering all options.
 
+### 1. Full Gaming Build (Latest ESU + Ultra Debloat + Stasix Ultra Performance + ROG Ally Drivers + Bootable USB)
 ```powershell
-# Recommended ROG Xbox Ally (2025) build (Win10 Pro + ESU + All RC73YA Drivers + Wi-Fi Fix + Debloat)
+cd rog-xbox-ally-win10-iso-builder
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\Build-Win10Iso.ps1 `
-    -ConfigFile .\presets\rog-xbox-ally-recommended.json -NonInteractive
-
-# Ultra-minimal ROG Xbox Ally build (removes Store, disables Game DVR, compresses to install.esd for FAT32)
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\Build-Win10Iso.ps1 `
-    -ConfigFile .\presets\rog-xbox-ally-ultra-minimal.json -NonInteractive
-
-# Generic clean debloated Windows 10 22H2 (ESU) ISO for any PC (no ROG Ally drivers/fix)
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\Build-Win10Iso.ps1 `
-    -ConfigFile .\presets\generic-win10-clean.json -NonInteractive
+    -DriversDir .\Drivers\RC73YA `
+    -IncludeRogXboxAllyWifiFix `
+    -UltraDebloat `
+    -ApplyStasixUltraPerformance `
+    -CreateUsb
 ```
 
-*(Works identically with Windows PowerShell 5.1 `powershell.exe` if `pwsh` is not installed.)*
-
-### Option 3 — Fast Rebuild from an Existing Local ISO
-If you already built a base Windows 10 22H2 ESU ISO and only want to tweak drivers or privacy settings without re-downloading ~4 GB from UUP dump:
-
+### 2. Fast Rebuild from an Existing Local ISO + Flash to USB
+If you already built a base ISO in `output\` (skips UUP dump download):
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\Build-Win10Iso.ps1 `
-    -BaseIsoPath "C:\path\to\Win10_22H2_Base.iso" `
-    -ConfigFile .\presets\rog-xbox-ally-recommended.json -NonInteractive
+    -BaseIsoPath .\output\Win10_22H2_10.0.19045.7943_Pro_amd64_en-us_NoStoreApps_ROGAllyAllDrivers.iso `
+    -UltraDebloat `
+    -ApplyStasixUltraPerformance `
+    -CreateUsb
+```
+*(Existing ROG Xbox Ally Wi-Fi fix scripts inside the base ISO are detected and preserved automatically.)*
+
+### 3. Standalone Bootable USB Creator (No Rufus Needed)
+List eligible USB flash drives:
+```powershell
+.\Write-BootableUsb.ps1 -ListDisks
 ```
 
----
+Flash any ISO interactively (lists USB drives and asks you to type `WIPE` to confirm):
+```powershell
+.\Write-BootableUsb.ps1 -IsoPath .\output\Win10_22H2_...iso
+```
 
-## Customization Reference (`presets/*.json`)
+Flash a specific USB disk directly:
+```powershell
+.\Write-BootableUsb.ps1 -IsoPath .\output\Win10_22H2_...iso -DiskNumber 2
+```
 
-Every interactive wizard run automatically saves your choices to `last-config.json`. You can edit any preset JSON or copy it to create your own:
-
-| Option | Default | Description |
-|---|---|---|
-| `Edition` | `"professional"` | `professional`, `core`, `professionaln`, `coren` |
-| `Language` | `"en-us"` | UUP dump language pack code (e.g. `en-us`, `en-gb`) |
-| `IncludeEsuUpdates` | `true` | Integrate latest 22H2 updates including ESU via UUP dump |
-| `IncludeNetFx3` | `false` | Integrate .NET Framework 3.5 |
-| `ConvertToEsd` | `false` | Compress `install.wim` to `install.esd` (<4 GB for FAT32 USB) |
-| `IncludeRogXboxAllyDrivers` | `true` | Download, unpack & inject official ASUS `RC73YA` drivers |
-| `RogDriverCategories` | `["All"]` | `All`, or subset: `Networking`, `Chipset`, `Graphics`, `Audio`, `CardReader`, `PointingDevice`, `Bluetooth`, `Biometric`, `AsusSystemControl` |
-| `IncludeRogXboxAllyWifiFix` | `true` | Embed & auto-apply `freshdex/rog-xbox-ally-win10-wifi-fix` |
-| `StoreAppsProfile` | `"KeepStoreOnly"` | `KeepStoreOnly`, `RemoveAllIncludingStore`, `KeepEssentialUtilities`, `None` |
-| `CustomKeepAppPatterns` | `[]` | Extra regex patterns for Store apps to keep |
-| `DisableTelemetry` | `true` | Disable telemetry, `DiagTrack`, `dmwappushservice`, Ad ID, Timeline |
-| `DisableCortanaAndWebSearch` | `true` | Disable Cortana and Start Menu Bing/Web Search |
-| `DisableConsumerFeatures` | `true` | Disable CloudContent & ContentDeliveryManager (no silent app installs) |
-| `DisableNewsAndMeetNow` | `true` | Disable Taskbar News & Interests and Meet Now |
-| `DisableOneDrive` | `true` | Remove OneDrive auto-setup and disable FileSyncNGSC |
-| `DisableErrorReporting` | `true` | Disable Windows Error Reporting |
-| `DisableGameDvr` | `false` | Disable Xbox Game Bar / Game DVR |
-| `UiShowFileExtensions` | `true` | Show file extensions and open Explorer to *This PC* |
+Optional USB flags:
+- `-PartitionScheme GPT` — Pure UEFI GPT layout (default is `MBR` + FAT32 active partition, which boots **both** UEFI Secure Boot ON/OFF and Legacy BIOS).
+- `-UseDualPartition` — Creates a 1 GB FAT32 boot partition + NTFS data partition so >4 GB `install.wim` copies untouched without `install.swm` splitting (UEFI Secure Boot compatible).
+- `-Force` — Skips the interactive `WIPE` confirmation prompt.
 
 ---
 
-## Flashing to USB & Post-Install Notes
+## What `-ApplyStasixUltraPerformance` Applies
 
-- **USB Flashing:** If `ConvertToEsd` is `false`, `install.wim` exceeds FAT32's 4 GB file limit — use **[Rufus](https://rufus.ie/)** (NTFS + UEFI:NTFS) or **[Ventoy](https://www.ventoy.net/)**. Enable `ConvertToEsd` if you need plain FAT32 compatibility.
-- **Verifying the Wi-Fi Fix after Install:** Check `C:\Windows\Temp\ROGXboxAlly-WiFi-Fix.log` or run `C:\ProgramData\ROGXboxAlly-Win10-WiFi-Fix\tools\Check-Status.bat`.
-- **ESU Licensing:** Official ESU updates up through the downloaded build are integrated offline into the ISO. Continuing to receive *future* monthly ESU security updates automatically via Windows Update after installation requires a valid Windows 10 ESU enrollment/license.
+Synced directly from Stasix (`src/`):
+- **Services (`services.rs`)**: Mirrors the exact `LOCKED` (37) + `KEEP` (94) Ultra Performance allowlist offline; disables non-essential Win32 services while preserving Store, Xbox/Game Pass, Bluetooth, Wi-Fi, audio, thermals, anti-cheat, browser cookie elevation, and `SysMain` + Launch Prefetch (`EnablePrefetcher = 3`).
+- **Power & OS (`system.rs`)**:
+  - Duplicates hidden Ultimate Performance plan to Stasix's fixed GUID (`57a51700-0b00-4c00-8000-000000000001`), disables PCIe ASPM (AC & DC) and disk idle sleep (AC & DC), and activates it.
+  - Enables Fast Startup with reduced hibernation file (`powercfg /hibernate /type reduced`).
+  - Disables WPAD proxy auto-detection, Multiplane Overlays (`OverlayTestMode = 5`), Explorer ~10s startup app delay, lock screen curtain (`NoLockScreen = 1`), and Windows Firewall profiles (keeping `mpssvc` running for Store/Game Pass).
+  - Enables Fast Shutdown & Restart (`2000ms` timeouts, `AutoEndTasks = 1`) and Quiet Boot (`DisableStatusMessages = 1`, `EnableFirstLogonAnimation = 0`, `bootuxdisabled on`).
+- **Storage / NTFS (`hdd.rs`)**: Disables Last Access timestamps, 8.3 short names, Windows Search indexing (`WSearch`), Delivery Optimization P2P (`DODownloadMode = 0`), and disk sleep; boosts `NtfsMemoryUsage = 2`, `NtfsMftZoneReservation = 2`, keeps SSD TRIM on, enables `DisablePagingExecutive = 1` automatically on PCs with 8 GB+ RAM, and enables Storage Sense.
+- **Boot / BCD (`bcd.rs`)**: Sets legacy boot menu, `bootstatuspolicy IgnoreAllFailures`, `hypervisorlaunchtype off` (+ offline VBS/HVCI disabled), `{fwbootmgr} timeout 0`, and 0s boot menu timeout on single-OS installs.
+- **Game Bar (`guide.rs`)**: Disables Xbox Game Bar, GameDVR, and Guide button hooks.
+- **Hardware-aware first-logon passes (`nvidia.rs` & `bios.rs`)**:
+  - If an NVIDIA GPU (`nvapi64.dll`) is detected: disables NVIDIA RTD3 power management, disables `nWizard_*` nView tasks & `NVWMI` auto-start, and applies all **18 Stasix NVIDIA DRS Global Ultra Performance settings**.
+  - If Lenovo ThinkPad WMI BIOS classes are detected (and unlocked): applies all **23 Stasix BIOS Ultra Performance settings** automatically.
+
+Logs on the installed PC: `C:\Windows\Temp\Stasix-UltraPerf.log`.
 
 ---
 
-## Credits & Related Projects
+## What `-UltraDebloat` Removes
 
-- [`freshdex/rog-xbox-ally-win10-wifi-fix`](https://github.com/freshdex/rog-xbox-ally-win10-wifi-fix) — Root-cause fix for MediaTek MT7922 / RZ616 Wi-Fi drops on Windows 10
-- [UUP dump](https://uupdump.net/) & `uup-converter-wimlib` (*abbodi1406*) — Official Microsoft UUP retrieval and WIM servicing
-- [ASUS ROG Xbox Ally (2025) Support](https://rog.asus.com/uk/gaming-handhelds/rog-ally/rog-xbox-ally-2025/helpdesk_download/) — Official `RC73YA` hardware drivers
+- **OneDrive** *(opt-out: `-KeepOneDrive`)*: Removes `OneDriveSetup.exe` (x86/x64), Start Menu shortcut, Default User `Run` installer key, File Explorer navigation pin, and disables OneDrive via GPO.
+- **Microsoft Defender & Security Center** *(opt-out: `-KeepDefender`)*: Removes `Microsoft.SecHealthUI` Appx & SystemApp, disables Defender optional features/capabilities, disables all 13 Defender/Security Center/System Guard services & kernel drivers (`WinDefend`, `WdFilter`, `WdBoot`, `WdNisSvc`, `WdNisDrv`, `Sense`, `MDCoreSvc`, `SecurityHealthService`, `wscsvc`, `webthreatdef*`, `Sgrm*`) offline with TrustedInstaller ownership takeover, disables Tamper Protection, SmartScreen, Security Center tray/notifications, and removes Defender runtime executables & Defender scheduled tasks (leaving `WinSxS` intact for clean servicing).
+- **Microsoft Edge** *(opt-out: `-KeepEdge`)*: Removes Edge browser & EdgeUpdate folders/shortcuts, disables Edge updater services/tasks, and blocks Chromium Edge auto-reinstall (preserves `EdgeWebView` if present).
+- **Windows Bloat Capabilities & Features**: Removes Quick Assist, IE11, Math Recognizer, Steps Recorder, WordPad, OneSync, Fax & Scan, Work Folders, XPS Services, Remote Differential Compression, and SMB1 (keeps Media Foundation codecs intact for games).
+- **Telemetry, Ads & UI Clutter**: Disables Telemetry (`AllowTelemetry = 0`), DiagTrack & SQM WMI autologgers, Advertising ID, CEIP, Feedback, WER, News & Interests, Meet Now, Cortana/Bing web search, background apps, SCOOBE nag screens, and telemetry scheduled tasks.
 
-## License
+Logs on the installed PC: `C:\Windows\Temp\UltraDebloat.log`.
 
-MIT — see [LICENSE](LICENSE).
+---
+
+## Optional Software Integration
+
+Add any combination of these flags to `Build-Win10Iso.ps1` (or toggle `[13]`, `[14]`, `[15]` in `Win10-ISO-Builder.bat`):
+
+- **`-IncludeTerminalCanary`** — Resolves and downloads the latest **Windows Terminal Canary** `.msixbundle` + `Microsoft.UI.Xaml.2.8` + `Microsoft.VCLibs.140.00.Desktop` from `aka.ms/terminal-canary-installer` and provisions it offline into `install.wim` (with automatic `FirstLogonCommands` fallback if offline DISM provisioning is blocked).
+- **`-IncludePowerShellPreview`** — Fetches the latest **PowerShell Preview** prerelease `win-<arch>.zip` from GitHub Releases, extracts it offline to `C:\Program Files\PowerShell\7-preview`, adds it to system `PATH` + `App Paths\pwsh.exe` + `pwsh-preview.cmd`, and creates a Start Menu shortcut during `specialize`.
+- **`-IncludeChrome`** — Downloads Google's official **Chrome Standalone Enterprise MSI** for your architecture, stages it into the image, installs silently during `specialize` (`msiexec /qn`), and removes the installer `.msi` afterward to save disk space.
+
+Downloaded installers are cached in `SoftwareCache\` so repeated ISO builds don't re-download the same versions. Logs on the installed PC: `C:\Windows\Temp\OptionalSoftware.log`.
+
+---
+
+## Other Common Options
+
+- `-BuildNumber "19045.7940"` — Pin a specific Patch Tuesday UUP dump build.
+- `-ConvertToEsd` — Compress `install.wim` to `install.esd` (smaller ISO).
+- `-IncludeNetFx3` — Enable .NET Framework 3.5 offline.
+- `-OutputTag "_CustomTag"` — Override the automatic ISO filename suffix.
+- Drop extra `.msu` / `.cab` files into `ExtraUpdates\` to slipstream additional Microsoft Update Catalog packages.

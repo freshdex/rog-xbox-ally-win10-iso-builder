@@ -1,14 +1,28 @@
+# Build artifacts, downloaded ISOs, drivers, software cache, and tools
 work/
 output/
+Drivers/
+SoftwareCache/
 tools/
 driver-cache/
-last-config.json
+ExtraUpdates/*
+!ExtraUpdates/.gitkeep
+
+# Binary & media files
 *.iso
 *.wim
 *.esd
+*.swm
 *.cab
 *.msu
+*.msi
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
 *.exe
 *.7z
 *.zip
 *.log
+*.part
+last-config.json
