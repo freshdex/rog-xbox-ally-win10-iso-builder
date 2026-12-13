@@ -172,7 +172,11 @@ function Set-RegistryValue {
     if (-not (Test-Path -LiteralPath $KeyPath)) {
         New-Item -Path $KeyPath -Force | Out-Null
     }
-    New-ItemProperty -Path $KeyPath -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+    try {
+        New-ItemProperty -Path $KeyPath -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+    } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+        Write-Warn "Skipped TrustedInstaller-protected registry value '$KeyPath\$Name' (access denied)."
+    }
 }
 
 function Dismount-OfflineRegistryHive {
@@ -944,7 +948,8 @@ exit /b 0
         if ($cfg.DisableNewsAndMeetNow) {
             Write-Info "Disabling News & Interests (Feeds) and Meet Now..."
             Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Policies\Microsoft\Windows\Windows Feeds" -Name "EnableFeeds" -Value 0
-            Set-RegistryValue -KeyPath "Registry::$hiveSoftware\Microsoft\Windows\CurrentVersion\Policies\Explorer" -Name "HideSCAMeetNow" -Value 1
+            # Use Default User Policies\Explorer (HKLM\SOFTWARE\...\Policies\Explorer is TrustedInstaller-owned offline)
+            Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer" -Name "HideSCAMeetNow" -Value 1
             Set-RegistryValue -KeyPath "Registry::$hiveDefault\Software\Microsoft\Windows\CurrentVersion\Feeds" -Name "ShellFeedsTaskbarViewMode" -Value 2
             Write-Ok "News & Interests and Meet Now disabled."
         }
