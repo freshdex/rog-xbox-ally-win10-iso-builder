@@ -1,0 +1,14 @@
+work/
+output/
+tools/
+driver-cache/
+last-config.json
+*.iso
+*.wim
+*.esd
+*.cab
+*.msu
+*.exe
+*.7z
+*.zip
+*.log

@@ -1,0 +1,24 @@
+{
+  "Edition": "professional",
+  "Language": "en-us",
+  "Arch": "amd64",
+  "IncludeEsuUpdates": true,
+  "IncludeNetFx3": false,
+  "ConvertToEsd": true,
+  "IncludeRogXboxAllyDrivers": true,
+  "RogDriverCategories": [
+    "All"
+  ],
+  "IncludeRogXboxAllyWifiFix": true,
+  "StoreAppsProfile": "RemoveAllIncludingStore",
+  "CustomKeepAppPatterns": [],
+  "DisableTelemetry": true,
+  "DisableCortanaAndWebSearch": true,
+  "DisableConsumerFeatures": true,
+  "DisableNewsAndMeetNow": true,
+  "DisableOneDrive": true,
+  "DisableErrorReporting": true,
+  "DisableGameDvr": true,
+  "UiShowFileExtensions": true,
+  "OutputTag": "_ROGAlly_UltraMinimal"
+}
