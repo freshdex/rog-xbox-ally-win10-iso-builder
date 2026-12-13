@@ -26,22 +26,44 @@ function Invoke-FastDownload {
     if (Test-Path -LiteralPath $tmpFile) { Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue }
 
     if ($Label) { Write-Info "Downloading $Label..." }
+
+    $downloaded = $false
     $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($curl) {
         $global:LASTEXITCODE = 0
-        & $curl.Source -fsSL --retry 3 --retry-delay 2 -A "Win10-ISO-Builder" -o $tmpFile $Uri
-        if ($LASTEXITCODE -ne 0) {
+        & $curl.Source -fsSL --http1.1 --retry 4 --retry-delay 3 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o $tmpFile $Uri
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpFile) -and (Get-Item -LiteralPath $tmpFile).Length -ge 1024) {
+            $downloaded = $true
+        } else {
+            Write-Warn "curl.exe failed (exit $LASTEXITCODE) for $Uri; falling back to Invoke-WebRequest..."
             Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-            throw "curl.exe failed (exit $LASTEXITCODE) downloading $Uri"
         }
-    } else {
+    }
+
+    if (-not $downloaded) {
         $prevProg = $ProgressPreference
         try {
             $ProgressPreference = "SilentlyContinue"
-            Invoke-WebRequest -Uri $Uri -OutFile $tmpFile -Headers @{ "User-Agent" = "Win10-ISO-Builder" } -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 300
-        } catch {
-            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-            throw
+            $lastErr = $null
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                    Invoke-WebRequest -Uri $Uri -OutFile $tmpFile -Headers @{ "User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" } -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 300
+                    if ((Test-Path -LiteralPath $tmpFile) -and (Get-Item -LiteralPath $tmpFile).Length -ge 1024) {
+                        $downloaded = $true
+                        break
+                    }
+                } catch {
+                    $lastErr = $_
+                    Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+                    if ($attempt -lt 3) {
+                        Write-Warn "Download attempt $attempt/3 failed ($($_.Exception.Message)); retrying in 3s..."
+                        Start-Sleep -Seconds 3
+                    }
+                }
+            }
+            if (-not $downloaded) {
+                throw "Failed to download '$Uri' after retries: $lastErr"
+            }
         } finally {
             $ProgressPreference = $prevProg
         }
@@ -72,7 +94,7 @@ function Get-OptionalSoftwarePackages {
         default { "x64" }
     }
 
-    $manifest = [ordered]@{
+    $manifest = @{
         TerminalCanary    = $null
         PowerShellPreview = $null
         Chrome            = $null
@@ -204,10 +226,10 @@ function Get-OptionalSoftwarePackages {
 function Install-OfflineOptionalSoftware {
     param(
         [Parameter(Mandatory)][string]$MountDir,
-        [Parameter(Mandatory)][hashtable]$Packages
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Packages
     )
 
-    $result = [ordered]@{
+    $result = @{
         NeedsSpecialize = $false
         NeedsFirstLogon = $false
         TerminalFallbackStaged = $false

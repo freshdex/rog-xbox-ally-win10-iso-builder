@@ -146,6 +146,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 # Ensure TLS 1.2 works in Windows PowerShell 5.1 for GitHub / UUP dump / Microsoft endpoints
 try {
@@ -161,25 +162,25 @@ if (-not $ExtraUpdatesDir) { $ExtraUpdatesDir = Join-Path $scriptRoot "ExtraUpda
 
 function Write-Step {
     param([string]$Message)
-    Write-Output ""
-    Write-Output "======================================================================"
-    Write-Output "  $Message"
-    Write-Output "======================================================================"
+    [Console]::WriteLine("")
+    [Console]::WriteLine("======================================================================")
+    [Console]::WriteLine("  $Message")
+    [Console]::WriteLine("======================================================================")
 }
 
 function Write-Info {
     param([string]$Message)
-    Write-Output "[INFO] $Message"
+    [Console]::WriteLine("[INFO] $Message")
 }
 
 function Write-Ok {
     param([string]$Message)
-    Write-Output "[ OK ] $Message"
+    [Console]::WriteLine("[ OK ] $Message")
 }
 
 function Write-Warn {
     param([string]$Message)
-    Write-Output "[WARN] $Message"
+    [Console]::WriteLine("[WARN] $Message")
 }
 
 function Test-IsAdministrator {

@@ -61,15 +61,15 @@ $ErrorActionPreference = "Stop"
 
 function Write-UsbStep {
     param([string]$Message)
-    Write-Output ""
-    Write-Output "======================================================================"
-    Write-Output "  $Message"
-    Write-Output "======================================================================"
+    [Console]::WriteLine("")
+    [Console]::WriteLine("======================================================================")
+    [Console]::WriteLine("  $Message")
+    [Console]::WriteLine("======================================================================")
 }
 
-function Write-UsbInfo { param([string]$Message) Write-Output "[INFO] $Message" }
-function Write-UsbOk   { param([string]$Message) Write-Output "[ OK ] $Message" }
-function Write-UsbWarn { param([string]$Message) Write-Output "[WARN] $Message" }
+function Write-UsbInfo { param([string]$Message) [Console]::WriteLine("[INFO] $Message") }
+function Write-UsbOk   { param([string]$Message) [Console]::WriteLine("[ OK ] $Message") }
+function Write-UsbWarn { param([string]$Message) [Console]::WriteLine("[WARN] $Message") }
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()

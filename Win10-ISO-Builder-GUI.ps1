@@ -535,9 +535,9 @@ $script:ActiveAction = ""
                         <Button x:Name="BtnClearLog" Content="Clear Log" HorizontalAlignment="Right" Padding="8,3" FontSize="11.5"/>
                     </Grid>
 
-                    <TextBox Grid.Row="3" x:Name="TxtLog" IsReadOnly="True" TextWrapping="NoWrap"
+                    <TextBox Grid.Row="3" x:Name="TxtLog" IsReadOnly="True" TextWrapping="Wrap"
                              FontFamily="Consolas" FontSize="12"
-                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                             VerticalScrollBarVisibility="Auto"
                              Background="#0D1117" Foreground="#D0D7DE" Padding="8"/>
 
                     <Grid Grid.Row="4" Margin="0,10,0,0">
