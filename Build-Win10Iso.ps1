@@ -314,7 +314,7 @@ function Grant-OfflineRegistryKeyFullControl {
 function Set-OfflineRegistryValue {
     param(
         [Parameter(Mandatory)][string]$HiveRelativePath,
-        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Name,
         [Parameter(Mandatory)][object]$Value,
         [Parameter(Mandatory)][ValidateSet("DWord", "String", "ExpandString", "Binary")][string]$Kind
     )
@@ -340,8 +340,21 @@ function Set-OfflineRegistryValue {
             } finally {
                 if ($k) { $k.Dispose() }
             }
-        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-            Grant-OfflineRegistryKeyFullControl -SubKeyPath $subKey
+        } catch {
+            $ex = $_.Exception
+            $isAuthErr = ($ex -is [System.UnauthorizedAccessException]) -or
+                         ($ex -is [System.Security.SecurityException]) -or
+                         ($ex.InnerException -is [System.UnauthorizedAccessException]) -or
+                         ($ex.InnerException -is [System.Security.SecurityException])
+            if (-not $isAuthErr) { throw }
+
+            # Take ownership of the key (and its immediate parent if needed) before retrying write
+            $parentPath = Split-Path -Path $subKey -Parent
+            if ($parentPath) {
+                try { Grant-OfflineRegistryKeyFullControl -SubKeyPath $parentPath } catch {}
+            }
+            try { Grant-OfflineRegistryKeyFullControl -SubKeyPath $subKey } catch {}
+
             $k2 = $baseKey.OpenSubKey($subKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
             if (-not $k2) {
                 $k2 = $baseKey.CreateSubKey($subKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
@@ -364,7 +377,7 @@ function Set-OfflineRegistryValue {
 function Remove-OfflineRegistryValue {
     param(
         [Parameter(Mandatory)][string]$HiveRelativePath,
-        [Parameter(Mandatory)][string]$Name
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Name
     )
     $subKey = $HiveRelativePath -replace '^HKLM\\', ''
     $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
@@ -1080,6 +1093,12 @@ exit /b 0
         }
 
         $commitChanges = $true
+    } catch {
+        Write-Warn "Phase 2 customization failed: $($_.Exception.Message)"
+        if ($_.InvocationInfo -and $_.InvocationInfo.PositionMessage) {
+            Write-Warn $_.InvocationInfo.PositionMessage.Trim()
+        }
+        throw
     } finally {
         if ($defaultLoaded) {
             try { Dismount-OfflineRegistryHive -HiveMountKey $hiveDefault } catch { Write-Warn $_ }

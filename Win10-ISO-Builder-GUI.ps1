@@ -45,14 +45,27 @@ using System.Text;
 public class Win10GuiProcRunner {
     private Process _proc;
     private readonly ConcurrentQueue<string> _lines = new ConcurrentQueue<string>();
+    private string _lastLine = null;
     public volatile bool Running = false;
     public volatile int ExitCode = -1;
     public int ProcessId { get { return _proc != null ? _proc.Id : -1; } }
+
+    private void EnqueueLine(string line) {
+        if (line == null) return;
+        string trimmed = line.Trim();
+        // Deduplicate consecutive identical DISM/wimlib progress bar refreshes like [====69.0%====]
+        if (trimmed.Length > 0 && trimmed == _lastLine && (trimmed.StartsWith("[=") || trimmed.EndsWith("%]"))) {
+            return;
+        }
+        _lastLine = trimmed;
+        _lines.Enqueue(line);
+    }
 
     public void Start(string fileName, string arguments, string workingDir) {
         if (Running) throw new InvalidOperationException("Process already running.");
         Running = true;
         ExitCode = -1;
+        _lastLine = null;
 
         var psi = new ProcessStartInfo();
         psi.FileName = fileName;
@@ -69,10 +82,10 @@ public class Win10GuiProcRunner {
         _proc.StartInfo = psi;
         _proc.EnableRaisingEvents = true;
         _proc.OutputDataReceived += (s, e) => {
-            if (e.Data != null) _lines.Enqueue(e.Data);
+            if (e.Data != null) EnqueueLine(e.Data);
         };
         _proc.ErrorDataReceived += (s, e) => {
-            if (e.Data != null) _lines.Enqueue("[ERR] " + e.Data);
+            if (e.Data != null) EnqueueLine("[ERR] " + e.Data);
         };
         _proc.Exited += (s, e) => {
             try { ExitCode = _proc.ExitCode; } catch { ExitCode = -1; }
