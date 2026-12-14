@@ -268,13 +268,24 @@ try {
         Set-Disk -Number $DiskNumber -IsReadOnly $false
     }
 
-    Write-UsbInfo "Clearing existing partitions on Disk $DiskNumber..."
-    Clear-Disk -Number $DiskNumber -RemoveData -RemoveOEM -Confirm:$false
-    Start-Sleep -Seconds 1
+    if ($targetEntry.DiskObject.PartitionStyle -ne 'RAW') {
+        Write-UsbInfo "Clearing existing partitions on Disk $DiskNumber..."
+        Clear-Disk -Number $DiskNumber -RemoveData -RemoveOEM -Confirm:$false
+        Start-Sleep -Seconds 1
+    }
 
-    Write-UsbInfo "Initializing Disk $DiskNumber as $PartitionScheme..."
-    Initialize-Disk -Number $DiskNumber -PartitionStyle $PartitionScheme
-    Start-Sleep -Seconds 1
+    $diskAfterClear = Get-Disk -Number $DiskNumber
+    if ($diskAfterClear.PartitionStyle -eq 'RAW') {
+        Write-UsbInfo "Initializing Disk $DiskNumber as $PartitionScheme..."
+        Initialize-Disk -Number $DiskNumber -PartitionStyle $PartitionScheme
+        Start-Sleep -Seconds 1
+    } elseif ($diskAfterClear.PartitionStyle -ne $PartitionScheme) {
+        Write-UsbInfo "Converting Disk $DiskNumber from $($diskAfterClear.PartitionStyle) to $PartitionScheme..."
+        Set-Disk -Number $DiskNumber -PartitionStyle $PartitionScheme
+        Start-Sleep -Seconds 1
+    } else {
+        Write-UsbInfo "Disk $DiskNumber is already initialized as $PartitionScheme."
+    }
 
     $fatLabel = Get-Fat32SafeLabel -Label $VolumeLabel
     $bootDriveLetter = ""
